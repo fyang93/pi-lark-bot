@@ -392,21 +392,30 @@ export class LarkTransport implements BotTransport {
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       let response: any;
       try { response = await operation(); }
-      catch (_error) {
-        if (attempt === MAX_ATTEMPTS - 1) throw this.failure();
+      catch (error) {
+        if (attempt === MAX_ATTEMPTS - 1) throw this.failure(undefined, error);
         await delay(attempt);
         continue;
       }
       if (response?.code === 0) return response;
       // Generated SDK methods may swallow an HTTP exception and return undefined.
       // Treat that as a transport failure rather than a non-retryable business code.
-      if ((response != null && !RETRYABLE_CODES.has(response.code)) || attempt === MAX_ATTEMPTS - 1) throw this.failure();
+      if ((response != null && !RETRYABLE_CODES.has(response.code)) || attempt === MAX_ATTEMPTS - 1) throw this.failure(response);
       await delay(attempt);
     }
     throw this.failure();
   }
 
-  private failure(): Error {
+  private failure(response?: any, cause?: unknown): Error {
+    const diagnostic = {
+      code: typeof response?.code === "number" || typeof response?.code === "string" ? response.code : undefined,
+      status: Number.isFinite(response?.response?.status) ? response.response.status :
+        Number.isFinite(response?.status) ? response.status : undefined,
+      requestId: safeRequestId(response) ?? safeRequestId(cause),
+      errorName: cause instanceof Error ? cause.name : undefined,
+      errorCode: safeErrorCode(cause),
+    };
+    debugLog("api-failure", diagnostic);
     const message = "Lark 接口请求失败，请检查网络与应用权限。";
     this.report(message);
     return new Error(message);
@@ -451,6 +460,19 @@ function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string): Lark
       return method.bind(target);
     },
   }) as LarkSdk["defaultHttpInstance"];
+}
+
+function safeErrorCode(value: unknown): string | number | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const code = (value as any).code ?? (value as any).errno;
+  return typeof code === "number" || (typeof code === "string" && /^[A-Z0-9_-]{1,40}$/i.test(code)) ? code : undefined;
+}
+
+function safeRequestId(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const headers = (value as any).response?.headers ?? (value as any).headers;
+  const id = headers?.["x-tt-logid"] ?? headers?.["x-request-id"] ?? headers?.["X-Request-Id"] ?? (value as any).requestId;
+  return typeof id === "string" && /^[A-Z0-9._-]{1,100}$/i.test(id) ? id : undefined;
 }
 
 function delay(attempt: number): Promise<void> {

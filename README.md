@@ -121,9 +121,9 @@ Lark / 飞书品牌与应用的长连接区域可能不同。仅当长连接地�
 
 凭据、白名单、附件和会话历史保存在项目的 `.pi/lark-bot/`，自动排除在 Git 之外。内容为本地明文，请勿分享或提交该目录。
 
-## 调试消息接收
+## 调试日志
 
-如需查看飞书事件的 `message_type`、原始 `content`、引用关系及 post 解析结果，可在启动 Pi 前设置：
+设置 `PI_LARK_BOT_DEBUG=1` 后，接收事件的解析日志以及 API 请求失败的脱敏诊断（飞书错误码、HTTP 状态、请求 ID、网络错误码）写入项目 `.pi/lark-bot/debug.log`：
 
 ```sh
 PI_LARK_BOT_DEBUG=1 pi
