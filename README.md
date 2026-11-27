@@ -123,7 +123,7 @@ Lark / 飞书品牌与应用的长连接区域可能不同。仅当长连接地�
 
 ## 调试日志
 
-设置 `PI_LARK_BOT_DEBUG=1` 后，接收事件的解析日志以及 API 请求失败的脱敏诊断（飞书错误码、HTTP 状态、请求 ID、网络错误码）写入项目 `.pi/lark-bot/debug.log`：
+设置 `PI_LARK_BOT_DEBUG=1` 后，接收事件的解析日志及失败 API 的完整 response JSON 写入项目 `.pi/lark-bot/debug.log`。响应 JSON 不过滤字段、不截断；HTTP 层另记录请求方法、URL，以及异常响应的状态与响应头，不记录请求体或请求凭据。`api-http-failure` 记录每次失败（包括后续重试成功的请求），`api-failure` 记录最终上报的失败：
 
 ```sh
 PI_LARK_BOT_DEBUG=1 pi
@@ -134,10 +134,10 @@ PI_LARK_BOT_DEBUG=1 pi
 ## 开发
 
 ```sh
-npm install
-npm run typecheck
-npm test
-npm pack --dry-run
+bun install
+bun run typecheck
+bun run test
+bun pm pack --dry-run
 ```
 
 测试用模拟的 herdr 和 worker 进程，不连接真实终端或模型。真实平台审批和显示效果需用自己的应用验收。

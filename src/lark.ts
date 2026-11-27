@@ -408,12 +408,13 @@ export class LarkTransport implements BotTransport {
 
   private failure(response?: any, cause?: unknown): Error {
     const diagnostic = {
-      code: typeof response?.code === "number" || typeof response?.code === "string" ? response.code : undefined,
-      status: Number.isFinite(response?.response?.status) ? response.response.status :
-        Number.isFinite(response?.status) ? response.status : undefined,
-      requestId: safeRequestId(response) ?? safeRequestId(cause),
+      response,
+      status: (cause as any)?.response?.status,
+      headers: (cause as any)?.response?.headers,
+      responseData: (cause as any)?.response?.data,
       errorName: cause instanceof Error ? cause.name : undefined,
-      errorCode: safeErrorCode(cause),
+      errorMessage: cause instanceof Error ? cause.message : undefined,
+      errorCode: (cause as any)?.code,
     };
     debugLog("api-failure", diagnostic);
     const message = "Lark 接口请求失败，请检查网络与应用权限。";
@@ -436,6 +437,22 @@ function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string): Lark
     const maximum = typeof value.url === "string" && value.url.endsWith("/im/v1/files") && value.method === "POST" ? 60_000 : API_TIMEOUT_MS;
     return { ...value, timeout: Math.min(Number(value.timeout) || maximum, maximum) };
   };
+  const invoke = async (method: (...args: any[]) => any, args: unknown[], request: Record<string, unknown>) => {
+    try {
+      const response = await method.apply(http, args);
+      if (response?.code != null && response.code !== 0) {
+        debugLog("api-http-failure", { ...request, response });
+      }
+      return response;
+    } catch (error) {
+      const failure = error as any;
+      // Preserve the full response JSON, not the Axios request/config object.
+      debugLog("api-http-failure", { ...request, status: failure?.response?.status,
+        headers: failure?.response?.headers, response: failure?.response?.data,
+        errorMessage: error instanceof Error ? error.message : String(error), errorCode: failure?.code });
+      throw error;
+    }
+  };
   // Tenant token exchange calls HttpInstance.post(), whereas generated OpenAPI
   // methods call request(). Proxy both forms without changing SDK internals.
   return new Proxy(http, {
@@ -443,36 +460,24 @@ function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string): Lark
       const method = Reflect.get(target, key, receiver);
       if (typeof method !== "function") return method;
       if (key === "request") return async (value: Record<string, unknown>) => {
-        if (value.url !== primaryEndpoint) return method.call(target, options(value));
-        const result = await method.call(target, options({ ...value, url: wsEndpoint }));
+        const request = (url: unknown) => invoke(method, [options({ ...value, url })], { method: value.method, url });
+        if (value.url !== primaryEndpoint) return request(value.url);
+        const result = await request(wsEndpoint);
         // Retry only an explicit region mismatch, never auth/network errors or ordinary API calls.
         if (result?.code !== 1000040351 || wsEndpoint !== primaryEndpoint) return result;
-        const fallback = await method.call(target, options({ ...value, url: fallbackEndpoint }));
+        const fallback = await request(fallbackEndpoint);
         if (fallback?.code === 0) wsEndpoint = fallbackEndpoint;
         return fallback;
       };
       if (key === "get" || key === "delete" || key === "head" || key === "options") {
-        return (url: string, value?: Record<string, unknown>) => method.call(target, url, options(value));
+        return (url: string, value?: Record<string, unknown>) => invoke(method, [url, options(value)], { method: key.toUpperCase(), url });
       }
       if (key === "post" || key === "put" || key === "patch") {
-        return (url: string, data?: unknown, value?: Record<string, unknown>) => method.call(target, url, data, options(value));
+        return (url: string, data?: unknown, value?: Record<string, unknown>) => invoke(method, [url, data, options(value)], { method: key.toUpperCase(), url });
       }
       return method.bind(target);
     },
   }) as LarkSdk["defaultHttpInstance"];
-}
-
-function safeErrorCode(value: unknown): string | number | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const code = (value as any).code ?? (value as any).errno;
-  return typeof code === "number" || (typeof code === "string" && /^[A-Z0-9_-]{1,40}$/i.test(code)) ? code : undefined;
-}
-
-function safeRequestId(value: unknown): string | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const headers = (value as any).response?.headers ?? (value as any).headers;
-  const id = headers?.["x-tt-logid"] ?? headers?.["x-request-id"] ?? headers?.["X-Request-Id"] ?? (value as any).requestId;
-  return typeof id === "string" && /^[A-Z0-9._-]{1,100}$/i.test(id) ? id : undefined;
 }
 
 function delay(attempt: number): Promise<void> {
