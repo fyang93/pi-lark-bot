@@ -3,7 +3,7 @@ import { appendFileSync, constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
-import type { BotConfig, BotTransport, IncomingMessage } from "./types.js";
+import { CardUpdateRateLimit, type BotConfig, type BotTransport, type IncomingMessage } from "./types.ts";
 import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.js";
 
 /** The SDK surface used here; exported so integration tests can supply a real-shaped fake. */
@@ -223,7 +223,7 @@ export class LarkTransport implements BotTransport {
   async updateCard(messageId: string, value: object): Promise<void> {
     await this.request(() => this.client.im.v1.message.patch({
       path: { message_id: messageId }, data: { content: JSON.stringify(value) },
-    }));
+    }), "card-update");
   }
 
   private ready(): void {
@@ -388,16 +388,20 @@ export class LarkTransport implements BotTransport {
     throw this.failure();
   }
 
-  private async request(operation: () => Promise<any>): Promise<any> {
+  private async request(operation: () => Promise<any>, kind?: "card-update"): Promise<any> {
+    const limited = (code: unknown) => kind === "card-update" && [230429, 230020, 99991400].includes(Number(code));
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       let response: any;
       try { response = await operation(); }
       catch (error) {
+        const http = (error as any)?.response;
+        if (limited(http?.data?.code) || (kind === "card-update" && http?.status === 429)) throw new CardUpdateRateLimit();
         if (attempt === MAX_ATTEMPTS - 1) throw this.failure(undefined, error);
         await delay(attempt);
         continue;
       }
       if (response?.code === 0) return response;
+      if (limited(response?.code)) throw new CardUpdateRateLimit(); // scheduler backs off; HTTP layer logged the response
       // Generated SDK methods may swallow an HTTP exception and return undefined.
       // Treat that as a transport failure rather than a non-retryable business code.
       if ((response != null && !RETRYABLE_CODES.has(response.code)) || attempt === MAX_ATTEMPTS - 1) throw this.failure(response);

@@ -1,5 +1,9 @@
 export const MAX_PROMPT_BYTES = 64_000;
 
+export class CardUpdateRateLimit extends Error {
+  constructor() { super("Lark 接口限制了卡片更新频率。"); }
+}
+
 export interface BotConfig {
   version: 1;
   brand: "feishu" | "lark";
