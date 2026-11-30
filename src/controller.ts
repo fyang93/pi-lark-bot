@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { CardUpdateRateLimit } from "./types.ts";
 import { isMissing, loadAllowlist, loadPushTarget, readPrivateJson, saveAllowlist, savePushTarget, writePrivateJson } from "./storage.ts";
 import { MAX_PROMPT_BYTES, conversationKey, type BotConfig, type BotTransport, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
@@ -40,15 +42,35 @@ export class ProgressMessage {
   private pending: Promise<void> = Promise.resolve();
   private ended = false;
   private editing = false;
+  private nextEditAt = 0;
+  private cooldown = 0;
   constructor(private transport: BotTransport, private id: string, private interval = 1000,
     private onError: (error: unknown) => void = () => {}) {}
   set(text: string): void {
     if (this.ended) return;
     this.latest = splitText(text)[0]!;
-    if (!this.timer) this.timer = setTimeout(() => {
+    this.schedule();
+  }
+  private schedule(): void {
+    if (this.ended || this.editing || this.timer || this.latest === this.sent) return;
+    this.timer = setTimeout(() => {
       this.timer = undefined;
       this.enqueue();
-    }, this.interval);
+    }, Math.max(this.interval, this.nextEditAt - Date.now()));
+  }
+  private async edit(text: string): Promise<void> {
+    this.nextEditAt = Date.now() + this.interval;
+    try {
+      await this.transport.update(this.id, text);
+      this.sent = text;
+      this.cooldown = 0;
+    } catch (error) {
+      if (error instanceof CardUpdateRateLimit) {
+        this.cooldown = Math.min(30_000, Math.max(2_000, 2 * this.cooldown));
+        this.nextEditAt = Math.max(this.nextEditAt, Date.now() + this.cooldown);
+      }
+      throw error;
+    }
   }
   private enqueue(): void {
     if (this.editing) return;
@@ -56,20 +78,29 @@ export class ProgressMessage {
     this.pending = (async () => {
       const text = this.latest;
       if (text === this.sent) return;
-      try { await this.transport.update(this.id, text); this.sent = text; }
-      catch (error) { this.onError(error); }
+      try { await this.edit(text); }
+      catch (error) { if (!(error instanceof CardUpdateRateLimit)) this.onError(error); }
     })().finally(() => {
       this.editing = false;
-      if (!this.ended && this.latest !== this.sent && !this.timer) {
-        this.timer = setTimeout(() => { this.timer = undefined; this.enqueue(); }, this.interval);
-      }
+      this.schedule();
     });
   }
   cancel(): void { this.ended = true; clearTimeout(this.timer); this.timer = undefined; }
-  async finish(text: string): Promise<void> {
-    this.cancel();
+  async finish(text: string, signal?: AbortSignal): Promise<void> {
+    this.cancel(); // discard pending progress; only the final snapshot matters now
     await this.pending;
-    await this.transport.update(this.id, splitText(text)[0]!);
+    const final = splitText(text)[0]!;
+    if (final === this.sent) return;
+    for (let attempt = 0; !signal?.aborted; attempt++) {
+      const wait = this.nextEditAt - Date.now();
+      if (wait > 0) {
+        try { await sleep(wait, undefined, { signal }); }
+        catch (error) { if (signal?.aborted) return; throw error; }
+      }
+      if (signal?.aborted) return;
+      try { await this.edit(final); return; }
+      catch (error) { if (!(error instanceof CardUpdateRateLimit) || attempt >= 2) throw error; }
+    }
   }
 }
 
@@ -81,6 +112,7 @@ class ChatOutput {
   private text = "";
   private status = "⏳ 正在处理中…";
   private closed = false;
+  private readonly stop = new AbortController();
   constructor(private transport: BotTransport, private chatId: string, private interval: number | undefined,
     private onError: (error: unknown) => void) {}
   receive(event: WorkerEvent): void {
@@ -107,7 +139,7 @@ class ChatOutput {
         if (!progress) return;
         if (this.closed) { progress.cancel(); return; }
         const [first, ...rest] = splitText(text);
-        await progress.finish(first!);
+        await progress.finish(first!, this.stop.signal);
         for (const part of rest) {
           if (this.closed) return;
           await this.transport.send(this.chatId, part);
@@ -120,7 +152,7 @@ class ChatOutput {
     } else this.progress?.set(`${this.status}\n\n${this.text}`);
   }
   drain(): Promise<void> { return this.tail; }
-  close(): void { this.closed = true; this.progress?.cancel(); }
+  close(): void { this.closed = true; this.stop.abort(); this.progress?.cancel(); }
 }
 
 interface HandoffQueue { tail: Promise<void>; count: number }

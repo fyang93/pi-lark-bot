@@ -428,6 +428,33 @@ test("stream updates coalesce and final cannot be overwritten by an earlier in-f
   progress.set("late"); assert.equal(transport.updates.at(-1), "final");
 });
 
+test("final card PATCH observes the progress edit interval", async () => {
+  const transport = new FakeTransport(), started = deferred();
+  const times: number[] = [];
+  transport.update = async () => { times.push(Date.now()); started.resolve(); };
+  const progress = new ProgressMessage(transport, "card", 50);
+  progress.set("progress"); await started.promise;
+  await progress.finish("final");
+  assert.equal(times.length, 2);
+  assert.ok(times[1]! - times[0]! >= 49);
+});
+
+test("rate-limited progress yields to final after cooldown; no stale snapshot is sent", async () => {
+  const { CardUpdateRateLimit } = await import("../src/types.ts");
+  const transport = new FakeTransport(), started = deferred();
+  const times: number[] = [], errors: unknown[] = [];
+  transport.update = async (_id, text) => {
+    times.push(Date.now()); transport.updates.push(text);
+    if (times.length === 1) { started.resolve(); throw new CardUpdateRateLimit(); }
+  };
+  const progress = new ProgressMessage(transport, "card", 1, error => errors.push(error));
+  progress.set("first"); await started.promise;
+  progress.set("stale"); await progress.finish("final");
+  assert.deepEqual(transport.updates, ["first", "final"]);
+  assert.ok(times[1]! - times[0]! >= 1999);
+  assert.deepEqual(errors, []);
+});
+
 test("stop during asynchronous startup cannot resurrect a listener", async () => {
   const dir = await mkdtemp(join(tmpdir(), "lark-start-stop-"));
   const transport = new FakeTransport(); let starts = 0;

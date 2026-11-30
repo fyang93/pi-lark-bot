@@ -343,6 +343,17 @@ test("Markdown images without an image key degrade to text so the card is not re
   ].join("\n"));
 });
 
+test("card PATCH delegates rate-limit retries to the card scheduler", async () => {
+  const { CardUpdateRateLimit } = await import("../src/types.ts");
+  const fake = fakeSdk(); let attempts = 0;
+  const transport = new LarkTransport(config, undefined, fake.sdk);
+  fake.api.patch = async () => { attempts++; return { code: 230429 }; };
+  await assert.rejects(transport.update("card", "first"), CardUpdateRateLimit);
+  fake.api.patch = async () => { attempts++; throw { response: { status: 429 } }; };
+  await assert.rejects(transport.update("card", "second"), CardUpdateRateLimit);
+  assert.equal(attempts, 2);
+});
+
 test("uses idempotent create/reply/patch cards and bounded HTTP/retries", async () => {
   const fake = fakeSdk();
   const transport = new LarkTransport(config, undefined, fake.sdk);
