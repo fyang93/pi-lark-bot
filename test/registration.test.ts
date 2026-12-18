@@ -152,10 +152,19 @@ test("cancels the polling delay without making a poll request", async () => {
 });
 
 test("expires without polling when the server gives an expired device code", async () => {
+  const originalNow = Date.now;
+  let now = 1_000;
   let calls = 0;
-  globalThis.fetch = (async () => { calls++; return response({ verification_uri_complete: "https://accounts.feishu.cn/v", device_code: "d", expires_in: 0.001, interval: 0 }); }) as typeof fetch;
-  await assert.rejects(registerBot({ brand: "feishu", signal: new AbortController().signal, onUrl: () => {} }), /expired/);
-  assert.equal(calls, 2);
+  Date.now = () => now;
+  try {
+    globalThis.fetch = (async () => {
+      calls++;
+      if (calls === 2) now += 10;
+      return response({ verification_uri_complete: "https://accounts.feishu.cn/v", device_code: "d", expires_in: 0.001, interval: 0 });
+    }) as typeof fetch;
+    await assert.rejects(registerBot({ brand: "feishu", signal: new AbortController().signal, onUrl: () => {} }), /expired/);
+    assert.equal(calls, 2);
+  } finally { Date.now = originalNow; }
 });
 
 test("keeps timeout active while reading the initial response body", async () => {

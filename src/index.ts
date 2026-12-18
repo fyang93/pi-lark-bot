@@ -104,16 +104,24 @@ export default function larkBot(pi: ExtensionAPI): void {
     } finally { checkingPeer = false; }
   }
   let restoring = false;
+  let restoringTask: Promise<void> | undefined;
   async function restore(ctx: ExtensionContext, cwd: string, stateDir: string): Promise<void> {
     if (restoring || operation || shuttingDown || (controller?.status.active && started?.cwd === cwd)) return;
     restoring = true;
-    try {
+    const task = (async () => {
       // Never read credentials while another Pi already owns the inbound listener.
       const lock = await inspectLock(stateDir);
       const config = lock.state === "none" || lock.state === "stale" ? await migrateConfig(stateDir) : undefined;
+      if (shuttingDown) return;
       if (config && await enabledForApp(stateDir, config.appId)) await run("on", ctx, config.appId, true);
       else await refreshPeer(ctx, cwd, stateDir);
-    } finally { restoring = false; }
+    })();
+    restoringTask = task;
+    try { await task; }
+    finally {
+      if (restoringTask === task) restoringTask = undefined;
+      restoring = false;
+    }
   }
   let lastAutomaticError: string | undefined;
   let stopInFlight: Promise<void> | undefined;
@@ -151,6 +159,7 @@ export default function larkBot(pi: ExtensionAPI): void {
   pi.on("session_shutdown", async (event, ctx) => {
     shuttingDown = true; setupAbort.abort(); clearInterval(statusTimer);
     ctx?.ui.setStatus("lark-bot", undefined);
+    await restoringTask?.catch(() => {});
     await stop();
   });
   pi.on("session_start", async (_event, ctx) => {
