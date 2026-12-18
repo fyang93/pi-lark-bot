@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { BotController } from "../src/controller.ts";
+import { LarkTransport, type LarkSdk } from "../src/lark.ts";
 import {
   changeAllowlist, loadConfig, migrateConfig, readPrivateJson, saveCredentials,
   setEnabledFor, setPushTargetFor, writePrivateJson,
@@ -393,4 +396,168 @@ test("supplement: hot-loaded pushTarget checks appId, and same-App-ID relink pre
   assert.deepEqual(relinked.commands, { lint: { argv: ["bun", "run", "lint"] } });
   assert.equal(relinked.appSecret, "new-secret-value");
   await rm(relinkEnv.root, { recursive: true, force: true });
+});
+
+
+test("redaction covers Bearer, Basic, JSON/query token fields and API keys in successful output", async () => {
+  const env = await setupProject();
+  const config = await loadConfig(env.stateDir) as BotConfigV2;
+  config.commands = { creds: { argv: commandArgv(env.log, "credentials") } };
+  await writePrivateJson(env.configPath, config);
+  const transport = new FakeTransport();
+  const bot = new BotController({ config: await loadConfig(env.stateDir) as BotConfigV2, stateDir: env.stateDir,
+    transport, workers: new FakeWorkers(), projectDir: env.project });
+  try {
+    await bot.start();
+    await bot.receive(msg("creds", "/creds"));
+    await bot.drain();
+    const reply = transport.sends.find((send) => send.replyTo === "creds")!.text;
+    assert(reply.includes("plain-ok"));
+    assert(!reply.includes("eyJhbGciOiJIUzI1NiJ9"));
+    assert(!reply.includes("payload.sig"));
+    assert(!reply.includes("TOK-SECRET-111"));
+    assert(!reply.includes("REFRESH-SECRET-222"));
+    assert(!reply.includes("APIKEY-SECRET-333"));
+    assert(!reply.includes("HEADER-SECRET-444"));
+    assert(!reply.includes("QUERY-SECRET-555"));
+    assert(!reply.includes("dXNlcjpwYXNz"));
+    assert(reply.includes("[REDACTED]"));
+  } finally { await bot.stop(); await rm(env.root, { recursive: true, force: true }); }
+});
+
+test("manual App ID edit resets enabled/allowlist/pushTarget on migration and preserves commands", async () => {
+  const env = await setupProject();
+  await migrateConfig(env.stateDir); // establishes the binding for cli_review
+  const initial = await loadConfig(env.stateDir) as BotConfigV2;
+  await writePrivateJson(env.configPath, { ...initial, enabled: true, allowlist: ["ou_alice"],
+    pushTarget: { version: 1, appId: "cli_review", chatId: "oc_old", chatType: "group", setBy: "", setAt: "" },
+    commands: { ping: { argv: ["echo", "fixed"] } } });
+  await migrateConfig(env.stateDir);
+  assert.equal((await loadConfig(env.stateDir) as BotConfigV2).allowlist.length, 1);
+  // Direct manual edit changes only appId and leaves old authorization/enabled fields in the JSON.
+  await writePrivateJson(env.configPath, {
+    version: 2, brand: "feishu", domain: "feishu", appId: "cli_new", appSecret: "NEW-SECRET",
+    enabled: true, allowlist: ["ou_alice"],
+    pushTarget: { version: 1, appId: "cli_review", chatId: "oc_old", chatType: "group", setBy: "", setAt: "" },
+    commands: { ping: { argv: ["echo", "fixed"] } },
+  });
+  const reset = await migrateConfig(env.stateDir) as BotConfigV2;
+  assert.equal(reset.appId, "cli_new");
+  assert.equal(reset.enabled, false);
+  assert.deepEqual(reset.allowlist, []);
+  assert.equal(reset.pushTarget, null);
+  assert.deepEqual(reset.commands, { ping: { argv: ["echo", "fixed"] } });
+  assert.equal(reset.appSecret, "NEW-SECRET");
+  const final = await loadConfig(env.stateDir) as BotConfigV2;
+  assert.equal(final.enabled, false);
+  assert.deepEqual(final.allowlist, []);
+  await rm(env.root, { recursive: true, force: true });
+});
+
+test("startup snapshot applies the same config version even if the file changes during handshake", async () => {
+  const env = await setupProject();
+  const initial = await loadConfig(env.stateDir) as BotConfigV2;
+  initial.commands = { ping: { argv: commandArgv(env.log, "echo", "V1") } };
+  await writePrivateJson(env.configPath, initial);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const handshake = new Promise<void>((resolve) => { started = resolve; });
+  const transport = new FakeTransport();
+  transport.onStart = async () => { started(); await gate; };
+  const workers = new FakeWorkers();
+  const bot = new BotController({ config: await loadConfig(env.stateDir) as BotConfigV2, stateDir: env.stateDir,
+    transport, workers, projectDir: env.project, authorizeUser: async () => false });
+  try {
+    const starting = bot.start();
+    await handshake;
+    // Same App ID, enabled, but allowlist shrinks and command changes mid-handshake.
+    await writePrivateJson(env.configPath, { ...initial, allowlist: [], commands: { ping: { argv: commandArgv(env.log, "echo", "V2") } } });
+    release();
+    await starting;
+    await bot.receive(msg("after", "/ping"));
+    await bot.drain();
+    assert.deepEqual(await invocations(env.log), []);
+    assert(transport.sends.some((send) => send.replyTo === "after" && send.text.includes("拒绝")));
+    assert.deepEqual(workers.calls, []);
+  } finally { await bot.stop(); await rm(env.root, { recursive: true, force: true }); }
+});
+
+test("multi-process stale config lock recovery never loses concurrent updates", { timeout: 60_000 }, async () => {
+  const pexec = promisify(execFile);
+  const env = await setupProject();
+  const cli = resolve("node_modules/tsx/dist/cli.mjs");
+  const script = join(env.root, "worker.mts");
+  await writeFile(script, `import { updateConfig } from ${JSON.stringify(resolve("src/storage.ts"))};\n` +
+    `const [stateDir, id] = process.argv.slice(2);\n` +
+    `for (let i = 0; i < 10; i++) await updateConfig(stateDir, (c) => { c.commands[\`cmd_\${id}_\${i}\`] = { argv: ["echo", String(i)] }; });\n`);
+  const stale = join(env.stateDir, ".config.lock");
+  await mkdir(stale, { recursive: true, mode: 0o700 });
+  const old = new Date(Date.now() - 60_000);
+  await utimes(stale, old, old);
+  const count = 6;
+  await Promise.all(Array.from({ length: count }, (_, i) =>
+    pexec(process.execPath, [cli, script, env.stateDir, String(i)], { cwd: resolve("."), timeout: 30_000 })));
+  const final = await loadConfig(env.stateDir) as BotConfigV2;
+  for (let i = 0; i < count; i++) for (let j = 0; j < 10; j++) {
+    assert(final.commands[`cmd_${i}_${j}`], `missing cmd_${i}_${j}`);
+  }
+  await rm(env.root, { recursive: true, force: true });
+});
+
+
+test("real Lark post parsing with special attachment filenames never lets a configured command reach AI", async () => {
+  let handler: ((event: unknown) => Promise<void>) | undefined;
+  let ready!: () => void;
+  const readyEvent = new Promise<void>((resolve) => { ready = resolve; });
+  let callbacks: Record<string, (() => void) | undefined> = {};
+  const sent: Array<{ text: string; replyTo?: string }> = [];
+  const api: any = {
+    create: async (payload: any) => { sent.push({ text: JSON.parse(payload.data.content).body.elements[0].content }); return { code: 0, data: { message_id: `m_${sent.length}` } }; },
+    reply: async (payload: any) => { sent.push({ text: JSON.parse(payload.data.content).body.elements[0].content, replyTo: payload.path.message_id }); return { code: 0, data: { message_id: `r_${sent.length}` } }; },
+    patch: async () => ({ code: 0, data: {} }),
+    get: async () => ({ code: 0, data: { items: [] } }),
+  };
+  class Client {
+    im = { v1: { message: api, messageResource: { get: async () => ({}) }, file: { create: async () => ({ file_key: "k" }) } } };
+    async request() { return { code: 0, bot: { open_id: "ou_bot" } }; }
+  }
+  class EventDispatcher { register(handlers: any) { handler = handlers["im.message.receive_v1"]; } }
+  class WSClient { constructor(options: any) { callbacks = options; } async start() { ready(); } close() {} }
+  const sdk = {
+    Client, EventDispatcher, WSClient,
+    defaultHttpInstance: { request: async () => ({}), post: async () => ({}) },
+    Domain: { Feishu: "feishu", Lark: "lark" },
+  } as unknown as LarkSdk;
+  const env = await setupProject();
+  const config = await loadConfig(env.stateDir) as BotConfigV2;
+  config.commands = { ping: { argv: commandArgv(env.log, "echo", "fixed") } };
+  await writePrivateJson(env.configPath, config);
+  const loaded = await loadConfig(env.stateDir) as BotConfigV2;
+  const transport = new LarkTransport(loaded, undefined, sdk, undefined, env.project);
+  const workers = new FakeWorkers();
+  const bot = new BotController({ config: loaded, stateDir: env.stateDir, transport, workers,
+    projectDir: env.project, authorizeUser: async () => false });
+  try {
+    const starting = bot.start();
+    await readyEvent;
+    callbacks.onReady?.();
+    await starting;
+    const postEvent = (id: string, content: any) => ({
+      sender: { sender_type: "user", sender_id: { open_id: "ou_alice" } },
+      message: { message_id: id, chat_id: "oc_dm", chat_type: "p2p", message_type: "post", content: JSON.stringify(content) },
+    });
+    await (handler as any)(postEvent("special-1", { title: "", content: [[{ tag: "text", text: "/ping" }, { tag: "file", file_key: "k1", file_name: "[2026] 报告.pdf" }]] }));
+    await (handler as any)(postEvent("special-2", { title: "", content: [[{ tag: "text", text: "/ping" }, { tag: "file", file_key: "k2", file_name: "a]b.csv" }, { tag: "img", image_key: "k3" }]] }));
+    await (handler as any)(postEvent("special-3", { title: "/ping", content: [[{ tag: "img", image_key: "k4" }]] }));
+    await (handler as any)(postEvent("special-4", { title: "", content: [[{ tag: "text", text: "/ping" }]], files: [{ file_key: "k5", file_name: "[2026]报告.pdf" }] }));
+    await (handler as any)(postEvent("ordinary-post", { title: "", content: [[{ tag: "text", text: "please describe /ping in words" }, { tag: "img", image_key: "k6" }]] }));
+    await bot.drain();
+    assert.deepEqual(await invocations(env.log), [], "attached commands never execute");
+    for (const id of ["special-1", "special-2", "special-3", "special-4"]) {
+      assert(sent.find((entry) => entry.replyTo === id)?.text.includes("不接受引用或附件"), id);
+    }
+    assert.equal(workers.calls.length, 1, "ordinary post still reaches the model");
+    assert(workers.calls[0]!.text.includes("please describe /ping in words"));
+  } finally { await bot.stop(); await rm(env.root, { recursive: true, force: true }); }
 });

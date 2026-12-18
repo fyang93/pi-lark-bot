@@ -1,10 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { watch, type FSWatcher } from "node:fs";
-import { lstat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { CardUpdateRateLimit } from "./types.ts";
-import { changeAllowlist, isMissing, loadAllowlist, loadPushTarget, readPrivateJson, savePushTarget, validateConfig, writePrivateJson } from "./storage.ts";
+import { changeAllowlist, isMissing, loadAllowlist, loadPushTarget, readConfigSnapshot, readPrivateJson, savePushTarget, writePrivateJson } from "./storage.ts";
 import { MAX_PROMPT_BYTES, conversationKey, type BotCommandConfig, type BotConfig, type BotTransport, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
 
@@ -262,13 +261,25 @@ export class BotController {
     if (this.active) return;
     if (this.stopping) throw new Error("Lark 控制端正在停止，请稍后重试。");
     if (this.options.config.version === 2 && !this.options.config.enabled) return;
+    let boundAppId: string | undefined;
     try {
       const stored = await readPrivateJson(join(this.options.stateDir, "seen.json")) as { appId: string; ids: string[] };
       if (!stored || !Array.isArray(stored.ids) || stored.ids.some((x) => typeof x !== "string")) throw new Error("seen.json 格式无效，请检查消息去重记录。");
+      boundAppId = stored.appId;
       if (stored.appId === this.options.config.appId) this.seen = new Set(stored.ids.slice(-10_000));
     } catch (error) { if (!isMissing(error)) throw error; }
-    this.allowlist = await loadAllowlist(this.options.stateDir, this.options.config.appId);
-    this.pushTarget = await loadPushTarget(this.options.stateDir, this.options.config.appId);
+    const bindingMismatch = this.options.config.version === 2 && boundAppId !== undefined && boundAppId !== this.options.config.appId;
+    if (bindingMismatch) {
+      // A manually edited App ID never inherits authorization or push state.
+      this.allowlist = new Set();
+      this.pushTarget = undefined;
+    } else {
+      this.allowlist = await loadAllowlist(this.options.stateDir, this.options.config.appId);
+      this.pushTarget = await loadPushTarget(this.options.stateDir, this.options.config.appId);
+    }
+    if (this.options.config.version === 2 && boundAppId === undefined) {
+      await writePrivateJson(join(this.options.stateDir, "seen.json"), { appId: this.options.config.appId, ids: [] }).catch(() => {});
+    }
     if (this.stopping) throw new Error("Lark 控制端在启动期间已停止。");
     this.active = true;
     this.startupGate = new Promise<void>((resolve) => { this.openStartupGate = resolve; });
@@ -303,19 +314,17 @@ export class BotController {
 
   private async reloadConfigAtStartup(): Promise<void> {
     if (this.options.config.version !== 2) return;
-    let loaded: BotConfig;
-    try {
-      loaded = validateConfig(await readPrivateJson(join(this.options.stateDir, "config.json")));
-    } catch {
-      throw new Error("机器人配置缺失或无效，已取消启动。");
-    }
-    if (loaded.version !== 2) throw new Error("机器人配置已损坏或降级，已取消启动。");
+    let snapshot;
+    try { snapshot = await readConfigSnapshot(this.options.stateDir); }
+    catch { throw new Error("机器人配置缺失或无效，已取消启动。"); }
+    if (!snapshot) throw new Error("机器人配置缺失或无效，已取消启动。");
+    const loaded = snapshot.config;
     if (loaded.appId !== this.options.config.appId) throw new Error("机器人配置的 App ID 已变化，请重新执行 /lark-bot on。");
     if (!loaded.enabled) throw new Error("机器人配置已停用，已取消启动。");
     this.options.config = loaded;
     this.allowlist = new Set(loaded.allowlist);
     this.pushTarget = this.effectivePushTarget(loaded);
-    try { this.configFingerprint = await this.fingerprintConfig(); } catch { this.configFingerprint = undefined; }
+    this.configFingerprint = snapshot.fingerprint;
   }
 
   private async startConfigWatch(): Promise<void> {
@@ -336,13 +345,6 @@ export class BotController {
     } catch { /* watching is best-effort; receive() also syncs fingerprints */ }
   }
 
-  private async fingerprintConfig(): Promise<string | undefined> {
-    try {
-      const stat = await lstat(join(this.options.stateDir, "config.json"));
-      return `${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.size}`;
-    } catch (error) { if (isMissing(error)) return undefined; throw error; }
-  }
-
   private stopAfterConfigFailure(error: unknown): void {
     this.onError(error);
     this.active = false;
@@ -357,20 +359,16 @@ export class BotController {
 
   private async reloadConfigOnce(): Promise<void> {
     if (this.options.config.version !== 2 || !this.active) return;
-    let fingerprint: string | undefined;
-    try { fingerprint = await this.fingerprintConfig(); }
+    let snapshot;
+    try { snapshot = await readConfigSnapshot(this.options.stateDir); }
     catch (error) { this.stopAfterConfigFailure(error); return; }
-    if (fingerprint === undefined) {
+    if (!snapshot) {
       this.stopAfterConfigFailure(new Error("机器人配置缺失或无法验证，已停止监听。"));
       return;
     }
-    if (fingerprint === this.configFingerprint) return;
-    this.configFingerprint = fingerprint;
-    let loaded: BotConfig;
-    try {
-      loaded = validateConfig(await readPrivateJson(join(this.options.stateDir, "config.json")));
-    } catch (error) { this.stopAfterConfigFailure(error); return; }
-    if (loaded.version !== 2) { this.stopAfterConfigFailure(new Error("机器人配置已损坏或降级，已停止监听。")); return; }
+    if (snapshot.fingerprint === this.configFingerprint) return;
+    const loaded = snapshot.config;
+    this.configFingerprint = snapshot.fingerprint;
     if (loaded.appId !== this.options.config.appId) {
       this.stopAfterConfigFailure(new Error("机器人配置的 App ID 已变化，已停止监听；请重新执行 /lark-bot on。"));
       return;
@@ -703,16 +701,25 @@ export class BotController {
   private matchConfiguredCommand(message: IncomingMessage): ConfiguredCommandMatch | undefined {
     const config = this.options.config;
     if (config.version !== 2) return undefined;
-    let text = message.text.trim();
-    // Rich post parsing appends attachment markers to the text; strip them only
-    // for command matching so attached commands are rejected instead of reaching AI.
-    if (message.resourceReferences?.length) text = text.replace(/\[图片\]|\[文件:[^\]]*\]/g, "").trim();
+    const text = (message.commandText ?? message.text).trim();
     const match = text.match(/^\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\s+([\s\S]*))?$/);
-    if (!match) return undefined;
-    const name = match[1]!;
-    const def = config.commands[name];
-    if (!def) return undefined;
-    return { name, exact: match[2] === undefined, def };
+    if (match) {
+      const name = match[1]!;
+      const def = config.commands[name];
+      if (def) return { name, exact: match[2] === undefined, def };
+      return undefined;
+    }
+    // Directly constructed messages without commandText may carry rendered post
+    // markers such as "[文件: ...]"; recognize a leading configured command so
+    // attached commands are still rejected instead of reaching the model.
+    if (message.commandText === undefined && message.resourceReferences?.length) {
+      const prefix = text.match(/^\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?=$|[^A-Za-z0-9_-])/);
+      if (prefix) {
+        const def = config.commands[prefix[1]!];
+        if (def) return { name: prefix[1]!, exact: false, def };
+      }
+    }
+    return undefined;
   }
 
   private redactOutput(text: string): string {
@@ -723,18 +730,24 @@ export class BotController {
     for (const [key, value] of Object.entries(process.env)) {
       if (value && value.length >= 4 && /(SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)/i.test(key)) secrets.add(value);
     }
-    for (const secret of secrets) if (secret.length >= 1) output = output.split(secret).join("[REDACTED]");
-    return output.replace(/((?:app_?secret|appsecret|tenant_access_token|access_token|authorization|api_?key|password|secret)\s*[:=]\s*)([^\s"'`]+)/gi, "$1[REDACTED]");
+    for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
+      if (secret.length >= 1) output = output.split(secret).join("[REDACTED]");
+    }
+    output = output
+      .replace(/\b(Bearer|Basic)\s+[^\s"'`;,<>]+/gi, "$1 [REDACTED]")
+      .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[REDACTED]")
+      .replace(/(["']?(?:[A-Za-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key|apikey|authorization|bearer|cookie|credential|private[_-]?key|session)[A-Za-z0-9_-]*)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,"'&;]+)/gi, "$1[REDACTED]");
+    return output;
   }
 
   private async executeConfiguredCommand(message: IncomingMessage, match: ConfiguredCommandMatch): Promise<void> {
     const label = `/${match.name}`;
-    if (!match.exact) {
-      await this.options.transport.send(message.chatId, `用法：${label}（该命令为固定配置，不接受额外参数、引用或附件。）`, message.id);
-      return;
-    }
     if (message.parentMessageId || message.quotedText || message.resourceReferences?.length || message.attachments?.length) {
       await this.options.transport.send(message.chatId, `${label} 不接受引用或附件，未执行命令。`, message.id);
+      return;
+    }
+    if (!match.exact) {
+      await this.options.transport.send(message.chatId, `用法：${label}（该命令为固定配置，不接受额外参数、引用或附件。）`, message.id);
       return;
     }
     const result = await this.runUserCommand(match.def);

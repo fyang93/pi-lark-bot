@@ -336,7 +336,7 @@ export class LarkTransport implements BotTransport {
     }
     if (!["text", "post"].includes(message.message_type)) return deliver(`(${message.message_type})`, "message_type");
     try { content = JSON.parse(message.content); } catch { return deliver("(unparsable)", "content"); }
-    let parsed: { text: string; resources: ReferencedResource[] };
+    let parsed: { text: string; resources: ReferencedResource[]; commandText?: string };
     try {
       parsed = message.message_type === "post" ? parsePost(content) : parseText(content);
     } catch (error) {
@@ -347,8 +347,13 @@ export class LarkTransport implements BotTransport {
     }
     debugLog("parsed", { messageId: message.message_id, text: parsed.text, resources: parsed.resources });
     let text = parsed.text;
-    for (const key of mentionKeys) if (text.includes(key)) text = text.split(key).join("");
+    let commandText = parsed.commandText;
+    for (const key of mentionKeys) {
+      if (text.includes(key)) text = text.split(key).join("");
+      if (commandText?.includes(key)) commandText = commandText.split(key).join("");
+    }
     text = text.trim();
+    commandText = commandText?.trim();
     if (!text && !parsed.resources.length) {
       // An addressed post was received, but its payload shape is unsupported.
       // Report that explicitly instead of misleading the user with the empty-mention hint.
@@ -356,16 +361,17 @@ export class LarkTransport implements BotTransport {
         ? deliver("(post content unavailable)", "content")
         : deliver("(empty)", "empty_text");
     }
-    return this.dispatch(message, userId, text, group, undefined, parsed.resources);
+    return this.dispatch(message, userId, text, group, undefined, parsed.resources, commandText);
   }
 
-  private async dispatch(message: any, userId: string, text: string, group: boolean, unsupported?: IncomingMessage["unsupported"], resources: ReferencedResource[] = []): Promise<void> {
+  private async dispatch(message: any, userId: string, text: string, group: boolean, unsupported?: IncomingMessage["unsupported"], resources: ReferencedResource[] = [], commandText?: string): Promise<void> {
     // The SDK only hands over an event across a live connection, so what
     // matters is whether this transport was stopped, not which phase of the
     // connection lifecycle a status flag happens to hold.
     if (this._state === "stopped" || !this.onMessage) return;
     try {
       await this.onMessage({ id: message.message_id, userId, chatId: message.chat_id, text,
+        ...(commandText !== undefined ? { commandText } : {}),
         ...(resources.length ? { resourceReferences: resources.map((resource) => ({ key: resource.key, name: resource.name,
           type: resource.type === "image" ? "image" as const : "file" as const,
           apiType: resource.apiType === "image" ? "image" as const : "file" as const })) } : {}),
@@ -500,20 +506,20 @@ function parseText(value: unknown): { text: string; resources: ReferencedResourc
   return { text, resources: [] };
 }
 
-function parsePost(value: unknown): { text: string; resources: ReferencedResource[] } {
+function parsePost(value: unknown): { text: string; resources: ReferencedResource[]; commandText: string } {
   const root = value && typeof value === "object" && !Array.isArray(value) ? value as any : {};
   // Feishu sends either a locale wrapper (zh_cn/en_us) or a flat post object.
   const locale = root.zh_cn ?? root.en_us ?? root.ja_jp ?? (Array.isArray(root.content) ? root :
     Object.values(root).find((item: any) => item && typeof item === "object" && Array.isArray(item.content)));
   const blocks = locale && Array.isArray(locale.content) ? locale.content : [];
-  const lines: string[] = [], resources: ReferencedResource[] = [];
-  if (typeof locale?.title === "string" && locale.title) lines.push(locale.title);
+  const lines: string[] = [], plainLines: string[] = [], resources: ReferencedResource[] = [];
+  if (typeof locale?.title === "string" && locale.title) { lines.push(locale.title); plainLines.push(locale.title); }
   for (const block of blocks) {
     if (!Array.isArray(block)) continue;
-    const parts: string[] = [];
+    const parts: string[] = [], plainParts: string[] = [];
     for (const item of block) {
       if (!item || typeof item !== "object") continue;
-      if (typeof item.text === "string") parts.push(item.text);
+      if (typeof item.text === "string") { parts.push(item.text); plainParts.push(item.text); }
       else if (item.tag === "img" && typeof item.image_key === "string") {
         resources.push({ key: item.image_key, name: "image.bin", type: "image", apiType: "image" }); parts.push("[图片]");
       } else if ((item.tag === "media" || item.tag === "file") && typeof item.file_key === "string") {
@@ -522,6 +528,7 @@ function parsePost(value: unknown): { text: string; resources: ReferencedResourc
       }
     }
     if (parts.join("")) lines.push(parts.join(""));
+    if (plainParts.join("")) plainLines.push(plainParts.join(""));
   }
   // Newer Feishu clients put uploaded files beside content rather than inside a
   // rich-text block. They are still part of this one post request.
@@ -531,7 +538,7 @@ function parsePost(value: unknown): { text: string; resources: ReferencedResourc
     const name = typeof file.file_name === "string" && file.file_name ? file.file_name : "attachment.bin";
     resources.push({ key: file.file_key, name, type: "file", apiType: "file" });
   }
-  return { text: lines.join("\n"), resources };
+  return { text: lines.join("\n"), resources, commandText: plainLines.join("\n") };
 }
 
 function referencedResources(messageType: unknown, value: unknown): ReferencedResource[] {

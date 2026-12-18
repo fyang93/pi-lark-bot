@@ -14,6 +14,16 @@ if (mode === "echo") {
   // no output on purpose
 } else if (mode === "secret") {
   process.stdout.write(`leaked=${args.join(",")}\n`);
+} else if (mode === "credentials") {
+  process.stdout.write([
+    "plain-ok",
+    "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+    "access_token=TOK-SECRET-111",
+    JSON.stringify({ refresh_token: "REFRESH-SECRET-222", api_key: "APIKEY-SECRET-333" }),
+    "X-Api-Key: HEADER-SECRET-444",
+    "https://example.invalid/cb?token=QUERY-SECRET-555&ok=1",
+    "Basic dXNlcjpwYXNz",
+  ].join("\n") + "\n");
 } else if (mode === "leaky-fail") {
   process.stdout.write(`OUTPART-TOKEN ${args.join(",")}\n`);
   process.stderr.write(`ERRPART-TOKEN ${args.join(",")}\n`);

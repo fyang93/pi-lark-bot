@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink, utimes, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -27,6 +27,36 @@ export async function readPrivateJson(path: string, repairPermissions = true): P
     try { return JSON.parse(await handle.readFile("utf8")); }
     catch { throw new Error(`私有文件的 JSON 格式无效：${path}`); }
   } finally { await handle.close(); }
+}
+
+export interface ConfigSnapshot { config: BotConfigV2; fingerprint: string }
+
+/** Read config.json and its fingerprint from the same file descriptor/version. */
+export async function readConfigSnapshot(stateDir: string): Promise<ConfigSnapshot | undefined> {
+  try { await checkStateDirs(stateDir); }
+  catch (error) { if (isMissing(error)) return undefined; throw error; }
+  const path = join(stateDir, "config.json");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let handle;
+    try { handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW); }
+    catch (error) { if (isMissing(error)) return undefined; throw error; }
+    try {
+      const before = await handle.stat();
+      if (!before.isFile() || before.size > 4 * 1024 * 1024) throw new Error(`私有文件无效或过大：${path}`);
+      await handle.chmod(0o600).catch(() => {});
+      const raw = await handle.readFile("utf8");
+      const after = await handle.stat();
+      if (before.dev !== after.dev || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs ||
+        before.size !== after.size || Buffer.byteLength(raw) !== after.size) continue;
+      let parsed: unknown;
+      try { parsed = JSON.parse(raw); }
+      catch { throw new Error(`私有文件的 JSON 格式无效：${path}`); }
+      const config = validateConfig(parsed);
+      if (config.version !== 2) throw new Error("机器人配置已损坏或降级。");
+      return { config, fingerprint: `${after.dev}:${after.ino}:${after.mtimeMs}:${after.size}` };
+    } finally { await handle.close(); }
+  }
+  throw new Error("配置文件持续变化，无法读取一致快照。");
 }
 
 export async function writePrivateJson(path: string, value: unknown): Promise<void> {
@@ -198,35 +228,122 @@ async function readLegacyPushTarget(stateDir: string, appId: string): Promise<Pu
 const LEGACY_FILES = ["enabled.json", "allowlist.json", "push-target.json"];
 
 const stateLocks = new Map<string, Promise<void>>();
+const CONFIG_LOCK_STALE_MS = 30_000;
+const CONFIG_REAPER_STALE_MS = 30_000;
+
+async function processAlive(pid: number): Promise<boolean> {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
+async function writeLockOwner(dir: string, token: string): Promise<void> {
+  await writeFile(join(dir, "owner.json"), `${JSON.stringify({ pid: process.pid, token })}
+`, { mode: 0o600 });
+}
+
+async function readLockOwner(dir: string): Promise<{ pid: number; token: string } | undefined> {
+  try {
+    const raw = await readFile(join(dir, "owner.json"), "utf8");
+    const value = JSON.parse(raw) as { pid?: unknown; token?: unknown };
+    if (!value || !Number.isSafeInteger(value.pid) || (value.pid as number) <= 0 || typeof value.token !== "string") return undefined;
+    return { pid: value.pid as number, token: value.token };
+  } catch { return undefined; }
+}
+
+async function lockIsStale(dir: string, staleMs: number): Promise<boolean> {
+  let stat;
+  try { stat = await lstat(dir); }
+  catch (error) { if (isMissing(error)) return false; throw error; }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return true;
+  const owner = await readLockOwner(dir);
+  if (owner && !await processAlive(owner.pid)) return true;
+  return Date.now() - stat.mtimeMs > staleMs;
+}
+
+async function releaseOwnedLock(dir: string, token: string): Promise<void> {
+  try {
+    const owner = await readLockOwner(dir);
+    if (owner?.token === token) await rm(dir, { recursive: true, force: true });
+  } catch { /* never mask the caller's result */ }
+}
+
+async function acquireReaper(stateDir: string, deadline: number): Promise<{ dir: string; token: string } | undefined> {
+  const dir = join(stateDir, ".config.lock.reap");
+  const token = randomUUID();
+  for (;;) {
+    try {
+      await mkdir(dir, { mode: 0o700 });
+      await writeLockOwner(dir, token);
+      return { dir, token };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        await releaseOwnedLock(dir, token);
+        throw error;
+      }
+      try {
+        if (await lockIsStale(dir, CONFIG_REAPER_STALE_MS)) {
+          await rm(dir, { recursive: true, force: true });
+          continue;
+        }
+      } catch (inner) { if (!isMissing(inner)) throw inner; continue; }
+      if (Date.now() > deadline) return undefined;
+      await sleep(5 + Math.floor(Math.random() * 15));
+    }
+  }
+}
 
 /** Serialize read-modify-write config updates in-process and across processes. */
 async function withStateLock<T>(stateDir: string, fn: () => Promise<T>): Promise<T> {
   const previous = stateLocks.get(stateDir) ?? Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => { release = resolve; });
+  let releaseInProcess!: () => void;
+  const current = new Promise<void>((resolve) => { releaseInProcess = resolve; });
   const tail = previous.then(() => current);
   stateLocks.set(stateDir, tail);
   await previous;
   const lockDir = join(stateDir, ".config.lock");
+  const token = randomUUID();
   let held = false;
+  let heartbeat: NodeJS.Timeout | undefined;
   try {
     const deadline = Date.now() + 10_000;
     for (;;) {
-      try { await mkdir(lockDir, { mode: 0o700 }); held = true; break; }
-      catch (error) {
+      try {
+        await mkdir(lockDir, { mode: 0o700 });
+        try { await writeLockOwner(lockDir, token); }
+        catch (error) { await rm(lockDir, { recursive: true, force: true }).catch(() => {}); throw error; }
+        held = true;
+        heartbeat = setInterval(() => {
+          const now = new Date();
+          void utimes(lockDir, now, now).catch(() => {});
+        }, 5_000);
+        heartbeat.unref?.();
+        break;
+      } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        try {
-          const stat = await lstat(lockDir);
-          if (Date.now() - stat.mtimeMs > 30_000) { await rm(lockDir, { recursive: true, force: true }); continue; }
-        } catch (inner) { if (!isMissing(inner)) throw inner; continue; }
+        let stale = false;
+        try { stale = await lockIsStale(lockDir, CONFIG_LOCK_STALE_MS); }
+        catch (inner) { if (!isMissing(inner)) throw inner; }
+        if (stale) {
+          const reaper = await acquireReaper(stateDir, deadline);
+          if (reaper) {
+            try {
+              // Recheck under the reaper mutex: a successor may already hold a fresh lock.
+              if (await lockIsStale(lockDir, CONFIG_LOCK_STALE_MS)) {
+                await rm(lockDir, { recursive: true, force: true });
+              }
+            } finally { await releaseOwnedLock(reaper.dir, reaper.token); }
+          }
+          continue;
+        }
         if (Date.now() > deadline) throw new Error("配置更新繁忙，请稍后重试。");
         await sleep(5 + Math.floor(Math.random() * 15));
       }
     }
     return await fn();
   } finally {
-    if (held) await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-    release();
+    if (heartbeat) clearInterval(heartbeat);
+    if (held) await releaseOwnedLock(lockDir, token);
+    releaseInProcess();
     if (stateLocks.get(stateDir) === tail) stateLocks.delete(stateDir);
   }
 }
@@ -258,6 +375,32 @@ async function cleanupStaleTemps(stateDir: string): Promise<void> {
   } catch (error) { if (!isMissing(error)) throw error; }
 }
 
+interface SeenState { appId: string; ids: string[] }
+
+async function readSeenState(stateDir: string): Promise<SeenState | undefined> {
+  try {
+    const value = await readPrivateJson(join(stateDir, "seen.json")) as { appId?: unknown; ids?: unknown } | null;
+    if (!value || typeof value !== "object" || typeof value.appId !== "string" ||
+      !Array.isArray(value.ids) || value.ids.some((id) => typeof id !== "string")) {
+      throw new Error("seen.json 格式无效，请检查消息去重记录。");
+    }
+    return { appId: value.appId, ids: value.ids as string[] };
+  } catch (error) { if (isMissing(error)) return undefined; throw error; }
+}
+
+/** Remember which App ID owns the saved authorization/enabled/push state, using the existing state file. */
+async function reconcileAppBindingLocked(stateDir: string, config: BotConfigV2): Promise<BotConfigV2> {
+  const seen = await readSeenState(stateDir);
+  if (seen && seen.appId !== config.appId) {
+    const reset = validateConfig({ ...config, enabled: false, allowlist: [], pushTarget: null }) as BotConfigV2;
+    await writeConfigAtomic(stateDir, reset);
+    await writePrivateJson(join(stateDir, "seen.json"), { appId: reset.appId, ids: [] });
+    return reset;
+  }
+  if (!seen) await writePrivateJson(join(stateDir, "seen.json"), { appId: config.appId, ids: [] });
+  return config;
+}
+
 async function migrateConfigLocked(stateDir: string): Promise<BotConfigV2 | undefined> {
   try { await checkStateDirs(stateDir); }
   catch (error) { if (isMissing(error)) return undefined; throw error; }
@@ -268,7 +411,7 @@ async function migrateConfigLocked(stateDir: string): Promise<BotConfigV2 | unde
     await privateDir(stateDir);
     await ensureIgnore(dirname(stateDir));
     await cleanupStaleTemps(stateDir);
-    return config;
+    return reconcileAppBindingLocked(stateDir, config);
   }
   // Validate every legacy sidecar before touching anything, so a corrupt file never yields a partial v2.
   const enabled = await readLegacyEnabled(stateDir, config.appId);
@@ -282,7 +425,7 @@ async function migrateConfigLocked(stateDir: string): Promise<BotConfigV2 | unde
   await writeConfigAtomic(stateDir, migrated);
   for (const file of LEGACY_FILES) await rm(join(stateDir, file), { force: true }).catch(() => {});
   await cleanupStaleTemps(stateDir);
-  return migrated;
+  return reconcileAppBindingLocked(stateDir, migrated);
 }
 
 /** Safely merge legacy v1 config and sidecars into the single v2 config.json. Idempotent. */
@@ -355,6 +498,9 @@ export async function saveCredentials(
     await writeConfigAtomic(stateDir, next);
     for (const file of LEGACY_FILES) await rm(join(stateDir, file), { force: true }).catch(() => {});
     await cleanupStaleTemps(stateDir);
+    if (!sameApp || !await readSeenState(stateDir)) {
+      await writePrivateJson(join(stateDir, "seen.json"), { appId: next.appId, ids: [] });
+    }
     return next;
   });
 }

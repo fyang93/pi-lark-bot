@@ -44,6 +44,8 @@ export interface IncomingMessage {
   userId: string;
   chatId: string;
   text: string;
+  /** Plain post text without rendered attachment markers, for configured-command matching only. */
+  commandText?: string;
   chatType?: "p2p" | "group";
   mentionedBot?: boolean;
   /** The directly quoted/replied-to message, if any. */
