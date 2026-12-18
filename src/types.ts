@@ -4,7 +4,13 @@ export class CardUpdateRateLimit extends Error {
   constructor() { super("Lark 接口限制了卡片更新频率。"); }
 }
 
-export interface BotConfig {
+export interface BotCommandConfig {
+  /** Fixed argv executed directly without a shell; user chat content is never appended. */
+  argv: string[];
+}
+
+/** Legacy v1 config shape, still accepted by in-memory APIs and read-only loaders for compatibility. */
+export interface BotConfigV1 {
   version: 1;
   brand: "feishu" | "lark";
   /** Region used for long-connection discovery; defaults to brand for old configs. */
@@ -12,6 +18,22 @@ export interface BotConfig {
   appId: string;
   appSecret: string;
 }
+
+/** Current persisted config shape: .pi/lark-bot/config.json is the sole source of truth. */
+export interface BotConfigV2 {
+  version: 2;
+  brand: "feishu" | "lark";
+  /** Region used for long-connection discovery; defaults to brand when omitted. */
+  domain?: "feishu" | "lark";
+  appId: string;
+  appSecret: string;
+  enabled: boolean;
+  allowlist: string[];
+  pushTarget: PushTarget | null;
+  commands: Record<string, BotCommandConfig>;
+}
+
+export type BotConfig = BotConfigV1 | BotConfigV2;
 
 export type IncomingAttachment =
   | { status: "ready"; type: "file" | "image" | "audio" | "video"; path: string; name: string; size: number; sourceMessageId: string }

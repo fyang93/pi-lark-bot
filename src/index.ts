@@ -2,7 +2,7 @@ import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@eare
 import { join } from "node:path";
 import { realpath } from "node:fs/promises";
 import { createConnection } from "node:net";
-import { acquireLock, inspectLock, isMissing, loadAllowlist, loadConfig, loadPushTarget, prepareState, readPrivateJson, saveAllowlist, savePushTarget, writePrivateJson } from "./storage.ts";
+import { acquireLock, changeAllowlist, enabledForApp, inspectLock, isMissing, loadConfig, loadPushTarget, migrateConfig, prepareState, readPrivateJson, saveCredentials, setEnabledFor, setPushTargetFor, updateConfig } from "./storage.ts";
 import type { BotController } from "./controller.ts";
 import { registerPushTools } from "./push-tools.ts";
 import { pushViaOwner, servePush, type Endpoint } from "./push-ipc.ts";
@@ -45,14 +45,6 @@ async function verifiedOwner(stateDir: string, endpoint: { cwd: string; appId: s
   });
 }
 
-async function enabledFor(stateDir: string, appId: string): Promise<boolean> {
-  try {
-    const value = await readPrivateJson(join(stateDir, "enabled.json")) as { appId?: unknown; enabled?: unknown };
-    if (!value || typeof value.appId !== "string" || typeof value.enabled !== "boolean") throw new Error("enabled.json 格式无效，请检查自动监听配置。");
-    return value.appId === appId && value.enabled;
-  } catch (error) { if (isMissing(error)) return false; throw error; }
-}
-
 const OPEN_ID = /^o[a-z]_[A-Za-z0-9_-]{6,120}$/;
 
 /** Without a listener there is no rejection history, so only a full open_id can be resolved. */
@@ -63,13 +55,13 @@ async function editAllowlistOffline(stateDir: string, appId: string, command: "a
   }
   const unlock = await acquireLock(stateDir);
   try {
-    const users = await loadAllowlist(stateDir, appId);
-    if (command === "allow") {
-      if (users.has(value)) return { ok: true, text: `${value} 已在白名单中。` };
-      users.add(value);
-    } else if (!users.delete(value)) return { ok: false, text: `${value} 不在白名单中。` };
-    await saveAllowlist(stateDir, appId, users);
-    return { ok: true, text: command === "allow" ? `已将 ${value} 加入白名单。` : `已将 ${value} 移出白名单。` };
+    await migrateConfig(stateDir);
+    const result = await changeAllowlist(stateDir, appId, (users) => {
+      if (command === "allow") users.add(value); else users.delete(value);
+    });
+    if (!result.changed) return { ok: false, text: command === "allow" ? `${value} 已在白名单中。` : `${value} 不在白名单中。` };
+    if (command === "allow") return { ok: true, text: `已将 ${value} 加入白名单。` };
+    return { ok: true, text: `已将 ${value} 移出白名单。` };
   } finally { await unlock(); }
 }
 
@@ -102,7 +94,7 @@ export default function larkBot(pi: ExtensionAPI): void {
         .catch((error) => { if (isMissing(error)) return undefined; throw error; }) as Endpoint | undefined;
       if (endpoint?.cwd === cwd && typeof endpoint.appId === "string" && typeof endpoint.socket === "string" &&
         typeof endpoint.token === "string" && typeof endpoint.ownerToken === "string" &&
-        await enabledFor(stateDir, endpoint.appId) && await verifiedOwner(stateDir, endpoint)) {
+        await enabledForApp(stateDir, endpoint.appId) && await verifiedOwner(stateDir, endpoint)) {
         const config = await loadConfig(stateDir);
         if (config?.appId === endpoint.appId) status = `🐤 ${config.brand === "lark" ? "Lark" : "Feishu"}`;
       }
@@ -118,8 +110,8 @@ export default function larkBot(pi: ExtensionAPI): void {
     try {
       // Never read credentials while another Pi already owns the inbound listener.
       const lock = await inspectLock(stateDir);
-      const config = lock.state === "none" || lock.state === "stale" ? await loadConfig(stateDir) : undefined;
-      if (config && await enabledFor(stateDir, config.appId)) await run("on", ctx, config.appId, true);
+      const config = lock.state === "none" || lock.state === "stale" ? await migrateConfig(stateDir) : undefined;
+      if (config && await enabledForApp(stateDir, config.appId)) await run("on", ctx, config.appId, true);
       else await refreshPeer(ctx, cwd, stateDir);
     } finally { restoring = false; }
   }
@@ -175,12 +167,10 @@ export default function larkBot(pi: ExtensionAPI): void {
     const cwd = await realpath(ctx.cwd);
     if (controller && started?.cwd === cwd) return controller.push(text);
     const stateDir = join(cwd, CONFIG_DIR_NAME, "lark-bot");
-    let preference: { appId?: unknown; enabled?: unknown };
-    try { preference = await readPrivateJson(join(stateDir, "enabled.json")) as typeof preference; }
-    catch (error) { if (isMissing(error)) return { ok: false, text: "此项目的 Lark 机器人当前未在监听。" }; throw error; }
-    if (!preference || preference.enabled !== true || typeof preference.appId !== "string")
+    const config = await loadConfig(stateDir).catch((error) => { if (isMissing(error)) return undefined; throw error; });
+    if (!config || !await enabledForApp(stateDir, config.appId))
       return { ok: false, text: "此项目的 Lark 机器人当前未在监听。" };
-    return pushViaOwner(stateDir, cwd, preference.appId, text);
+    return pushViaOwner(stateDir, cwd, config.appId, text);
   } });
   pi.registerCommand("lark-bot", {
     description: "Project-local Feishu/Lark bot: link, on, off",
@@ -203,7 +193,7 @@ export default function larkBot(pi: ExtensionAPI): void {
         const cwd = await realpath(ctx.cwd);
         const stateDir = join(cwd, CONFIG_DIR_NAME, "lark-bot");
         if (!command) {
-          const config = await loadConfig(stateDir), status = controller?.status;
+          const config = await migrateConfig(stateDir), status = controller?.status;
           const target = status?.pushTarget ?? (config ? await loadPushTarget(stateDir, config.appId) : undefined);
           const lock = await inspectLock(stateDir);
           const listener = status?.active ? "enabled in this pi"
@@ -226,19 +216,19 @@ export default function larkBot(pi: ExtensionAPI): void {
         if (command === "off") {
           if (!controller && (await inspectLock(stateDir)).state === "running") throw new Error("另一个 Pi 持有项目锁，请在该会话执行 /lark-bot off。");
           // A non-owner cannot turn off somebody else's live controller.
-          if (controller) await writePrivateJson(join(stateDir, "enabled.json"), { appId: started!.appId, enabled: false });
+          if (controller) await setEnabledFor(stateDir, started!.appId, false);
           else {
             const unlock = await acquireLock(stateDir);
             try {
-              const config = await loadConfig(stateDir);
-              if (config) await writePrivateJson(join(stateDir, "enabled.json"), { appId: config.appId, enabled: false });
+              const config = await migrateConfig(stateDir);
+              if (config) await setEnabledFor(stateDir, config.appId, false);
             } finally { await unlock(); }
           }
           await stop(); peerStatus = undefined; ctx.ui.setStatus("lark-bot", undefined);
           ctx.ui.notify("Lark bot stopped. Automatic listening disabled; session history preserved.", "info"); return;
         }
         if (command === "allow" || command === "deny" || command === "push") {
-          const config = await loadConfig(stateDir);
+          const config = await migrateConfig(stateDir);
           if (!config) throw new Error("请先执行 /lark-bot link 连接机器人。");
           // Allowlist and push target are controller state. Editing them from a
           // second pi while another one listens would be silently overwritten.
@@ -251,7 +241,7 @@ export default function larkBot(pi: ExtensionAPI): void {
               // A running controller reports the change through onNotice.
               if (controller) await controller.setPushTarget(undefined);
               else {
-                await savePushTarget(stateDir, undefined);
+                await setPushTargetFor(stateDir, config.appId, undefined);
                 ctx.ui.notify("Lark push target cleared.", "info");
               }
               return;
@@ -288,11 +278,11 @@ export default function larkBot(pi: ExtensionAPI): void {
         if (command === "link") {
           const unlock = await acquireLock(stateDir);
           try {
-            if (await loadConfig(stateDir) && !await ctx.ui.confirm("Replace this project's bot?", "Existing sessions will be preserved. Listening will not start automatically.", { signal: setupAbort.signal })) return;
+            if (await migrateConfig(stateDir) && !await ctx.ui.confirm("Replace this project's bot?", "Existing sessions will be preserved. Listening will not start automatically.", { signal: setupAbort.signal })) return;
             const { connectBot } = await import("./setup.ts");
             const config = await connectBot(ctx, setupAbort.signal);
             if (!config || shuttingDown) return;
-            await writePrivateJson(join(stateDir, "config.json"), config);
+            await saveCredentials(stateDir, { brand: config.brand, ...(config.domain ? { domain: config.domain } : {}), appId: config.appId, appSecret: config.appSecret });
             ctx.ui.notify("Credentials saved in project .pi/lark-bot/. Checking bot permissions…", "info");
             const missing = await missingBotPermissions(config, setupAbort.signal);
             if (shuttingDown) return;
@@ -307,7 +297,7 @@ export default function larkBot(pi: ExtensionAPI): void {
           } finally { await unlock(); }
           return;
         }
-        let config = await loadConfig(stateDir);
+        let config = await migrateConfig(stateDir);
         if (!config) throw new Error("请先执行 /lark-bot link 连接机器人。");
         requireHerdr();
         if (restoreAppId !== undefined && config.appId !== restoreAppId) throw new Error("机器人配置已变化，请重新执行 /lark-bot on。");
@@ -316,17 +306,19 @@ export default function larkBot(pi: ExtensionAPI): void {
         release = await acquireLock(stateDir);
         try {
           // Configuration may have changed during the confirmation dialog.
-          config = await loadConfig(stateDir);
+          config = await migrateConfig(stateDir);
           if (!config || (restoreAppId !== undefined && config.appId !== restoreAppId)) throw new Error("配置已变化，请检查后重试。");
           if (!config.domain) {
             const domain = await probeRegistrationDomain(config, config.brand);
             if (domain) {
-              config = { ...config, domain };
-              await writePrivateJson(join(stateDir, "config.json"), config);
+              config = await updateConfig(stateDir, (current) => {
+                if (current.appId !== config!.appId) throw new Error("配置已变化，请检查后重试。");
+                current.domain = domain;
+              });
             }
           }
           // A queued automatic start must not undo an off completed while it waited for the lock.
-          if (automatic && !await enabledFor(stateDir, config.appId)) { await stop(); return; }
+          if (automatic && !await enabledForApp(stateDir, config.appId)) { await stop(); return; }
           const [{ LarkTransport }, { HerdrWorkers }, { BotController }] = await Promise.all([
             import("./lark.ts"), import("./panes.ts"), import("./controller.ts"),
           ]);
@@ -351,7 +343,8 @@ export default function larkBot(pi: ExtensionAPI): void {
             onRequest: (key, request) => served
               ? served.handleWorkerRequest(key, request)
               : Promise.resolve({ ok: false, text: "Lark 控制端尚未就绪。" }) });
-          const instance = new BotController({ config, stateDir, transport, workers,
+          const runtimeConfig = config.version === 2 && !automatic ? { ...config, enabled: true } : config;
+          const instance = new BotController({ config: runtimeConfig, stateDir, transport, workers,
             defaultModel: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
             availableModels: ctx.modelRegistry.getAvailable().map((model) => ({ provider: model.provider, id: model.id })),
             authorizeUser: (userId, message, signal) => ctx.ui.confirm(
@@ -374,7 +367,7 @@ export default function larkBot(pi: ExtensionAPI): void {
           if (shuttingDown) { await stop(); return; }
           closePush = await servePush(stateDir, cwd, config.appId, release!.token, (text) => instance.push(text));
           started = { cwd, appId: config.appId };
-          if (!automatic) await writePrivateJson(join(stateDir, "enabled.json"), { appId: config.appId, enabled: true });
+          if (!automatic) await setEnabledFor(stateDir, config.appId, true);
           lastAutomaticError = undefined;
           ctx.ui.notify("Lark bot enabled: only allowlisted users can use direct messages or group @mentions. Run /lark-bot off to disable.", "info");
         } catch (error) { await stop(); throw error; }

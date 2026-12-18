@@ -95,9 +95,11 @@ test("linked on persists across launches; two sessions elect one listener; off s
     assert.equal(second.statuses.length, 0, "link alone has no Lark status");
     await first.commands.get("lark-bot").handler("on", first.ctx);
     assert.equal(starts, 1, first.messages.join("\n"));
-    assert.equal((await readPrivateJson(join(stateDir, "config.json")) as any).domain, "feishu", "on probes and persists the working region for a legacy config");
+    const onConfig = await readPrivateJson(join(stateDir, "config.json")) as any;
+    assert.equal(onConfig.domain, "feishu", "on probes and persists the working region for a legacy config");
+    assert.equal(onConfig.enabled, true, "v2 config records enabled without a sidecar file");
+    assert.equal(onConfig.pushTarget?.chatId, "oc_team", "migration preserves the push target inside config.json");
     assert.equal(first.statuses.at(-1), "🐤 Feishu");
-    assert.deepEqual(await readPrivateJson(join(stateDir, "enabled.json")), { appId: "cli_test", enabled: true });
     await waitFor(() => second.statuses.at(-1) === "🐤 Feishu");
     await second.handlers.get("session_start")({ reason: "startup" }, second.ctx);
     assert.equal(starts, 1, "the existing owner keeps the sole listener");
@@ -129,7 +131,7 @@ test("linked on persists across launches; two sessions elect one listener; off s
     await second.commands.get("lark-bot").handler("off", second.ctx);
     assert(second.messages.at(-1)?.includes("另一个 Pi 持有项目锁"));
     assert.equal(stops, 0, "a non-owner cannot stop the owner");
-    assert.deepEqual(await readPrivateJson(join(stateDir, "enabled.json")), { appId: "cli_test", enabled: true });
+    assert.equal((await readPrivateJson(join(stateDir, "config.json")) as any).enabled, true);
     await first.handlers.get("session_shutdown")({ reason: "quit" }, first.ctx);
     assert.equal(stops, 1);
     await assert.rejects(readPrivateJson(join(stateDir, "push-endpoint.json")), /ENOENT/);
@@ -149,7 +151,7 @@ test("linked on persists across launches; two sessions elect one listener; off s
     await waitFor(() => second.statuses.at(-1) === undefined);
     await assert.rejects(push(second, "after off"), /未在监听/);
     await assert.rejects(readPrivateJson(join(stateDir, "push-endpoint.json")), /ENOENT/);
-    assert.deepEqual(await readPrivateJson(join(stateDir, "enabled.json")), { appId: "cli_test", enabled: false });
+    assert.equal((await readPrivateJson(join(stateDir, "config.json")) as any).enabled, false);
     const fourth = next();
     await fourth.handlers.get("session_start")({ reason: "startup" }, fourth.ctx);
     assert.equal(starts, 2, "off disables future startup");
@@ -336,22 +338,26 @@ test("/lark-bot allow, deny and push edit project state without starting a liste
 
     await run("allow ou_alice0001");
     assert(h.messages.at(-1)?.includes("已将 ou_alice0001 加入白名单"));
-    assert.deepEqual(await readPrivateJson(join(stateDir, "allowlist.json")),
-      { appId: "cli_test", users: ["ou_alice0001"] });
+    const allowed = await readPrivateJson(join(stateDir, "config.json")) as any;
+    assert.equal(allowed.version, 2);
+    assert.deepEqual(allowed.allowlist, ["ou_alice0001"]);
+    await assert.rejects(readPrivateJson(join(stateDir, "allowlist.json")), /ENOENT/, "v2 writes only config.json");
     await run("allow ou_alice0001");
     assert(h.messages.at(-1)?.includes("已在白名单中"));
 
     await run("deny ou_alice0001");
-    assert.deepEqual(await readPrivateJson(join(stateDir, "allowlist.json")), { appId: "cli_test", users: [] });
+    assert.deepEqual((await readPrivateJson(join(stateDir, "config.json")) as any).allowlist, []);
     await run("deny ou_alice0001");
     assert(h.messages.at(-1)?.includes("不在白名单中"));
 
-    await writePrivateJson(join(stateDir, "push-target.json"),
-      { version: 1, appId: "cli_test", chatId: "oc_team", chatType: "group", setBy: "group:oc_team", setAt: "" });
+    const current = await readPrivateJson(join(stateDir, "config.json")) as any;
+    await writePrivateJson(join(stateDir, "config.json"), { ...current,
+      pushTarget: { version: 1, appId: "cli_test", chatId: "oc_team", chatType: "group", setBy: "group:oc_team", setAt: "" } });
     await run("push");
     assert(h.messages.at(-1)?.includes("group oc_team"));
     await run("push off");
     assert(h.messages.at(-1)?.includes("push target cleared"));
+    assert.equal((await readPrivateJson(join(stateDir, "config.json")) as any).pushTarget, null);
     await run("push");
     assert(h.messages.at(-1)?.includes("No push target configured"));
 

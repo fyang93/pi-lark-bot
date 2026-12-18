@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import * as ActualLark from "@larksuiteoapi/node-sdk";
 import { LarkTransport, type LarkSdk } from "../src/lark.ts";
-import type { BotConfig } from "../src/types.ts";
+import type { BotConfigV1 } from "../src/types.ts";
 
-const config: BotConfig = { version: 1, brand: "lark", appId: "cli_123", appSecret: "secret" };
+const config: BotConfigV1 = { version: 1, brand: "lark", appId: "cli_123", appSecret: "secret" };
 
 function fakeSdk() {
   let handler: ((event: unknown) => Promise<void>) | undefined;

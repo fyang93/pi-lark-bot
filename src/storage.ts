@@ -1,9 +1,10 @@
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, readFile, rename, rm, rmdir, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, readdir, readFile, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { BotConfig, PushTarget } from "./types.ts";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { BotCommandConfig, BotConfig, BotConfigV1, BotConfigV2, PushTarget } from "./types.ts";
 import type { Endpoint } from "./push-ipc.ts";
 
 export function isMissing(error: unknown): boolean {
@@ -40,75 +41,14 @@ export async function writePrivateJson(path: string, value: unknown): Promise<vo
   finally { await unlink(temp).catch(() => {}); }
 }
 
-export function validateConfig(value: unknown): BotConfig {
-  const c = value as Partial<BotConfig> | null;
-  if (!c || c.version !== 1 || !["feishu", "lark"].includes(c.brand ?? "") ||
-    typeof c.appId !== "string" || !/^cli_[a-zA-Z0-9_-]+$/.test(c.appId) ||
-    typeof c.appSecret !== "string" || !c.appSecret.trim() || c.appSecret.length > 4096) {
-    throw new Error("机器人配置无效：请检查品牌、以 cli_ 开头的 App ID 和 App Secret。");
+async function checkStateDirs(stateDir: string): Promise<void> {
+  for (const dir of [dirname(stateDir), stateDir]) {
+    const stat = await lstat(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`配置目录不安全，已拒绝访问：${dir}`);
   }
-  return { version: 1, brand: c.brand!, ...(c.domain === "feishu" || c.domain === "lark" ? { domain: c.domain } : {}), appId: c.appId, appSecret: c.appSecret };
 }
 
-export async function loadConfig(stateDir: string): Promise<BotConfig | undefined> {
-  try {
-    for (const dir of [dirname(stateDir), stateDir]) {
-      const stat = await lstat(dir);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`配置目录不安全，已拒绝访问：${dir}`);
-    }
-    return validateConfig(await readPrivateJson(join(stateDir, "config.json")));
-  } catch (error) { if (isMissing(error)) return undefined; throw error; }
-}
-
-/** Allowlisted senders are user open_ids only; group chats are never authorized as a unit. */
-export function validateAllowlist(value: unknown): { appId: string; users: string[] } {
-  const stored = value as { appId?: unknown; users?: unknown } | null;
-  if (!stored || typeof stored.appId !== "string" || !Array.isArray(stored.users) ||
-    stored.users.some((user) => typeof user !== "string" || !user)) throw new Error("allowlist.json 格式无效，请检查白名单文件。");
-  return { appId: stored.appId, users: stored.users as string[] };
-}
-
-/** An allowlist written under a different App ID never carries over. */
-export async function loadAllowlist(stateDir: string, appId: string): Promise<Set<string>> {
-  try {
-    const stored = validateAllowlist(await readPrivateJson(join(stateDir, "allowlist.json")));
-    return new Set(stored.appId === appId ? stored.users : []);
-  } catch (error) { if (isMissing(error)) return new Set(); throw error; }
-}
-
-export async function saveAllowlist(stateDir: string, appId: string, users: Iterable<string>): Promise<void> {
-  await writePrivateJson(join(stateDir, "allowlist.json"), { appId, users: [...new Set(users)].sort() });
-}
-
-export function validatePushTarget(value: unknown): PushTarget {
-  const target = value as Partial<PushTarget> | null;
-  if (!target || target.version !== 1 || typeof target.appId !== "string" || !target.appId ||
-    typeof target.chatId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(target.chatId) ||
-    (target.chatType !== "p2p" && target.chatType !== "group")) {
-    throw new Error("push-target.json 格式无效：请检查 appId、chatId 和 chatType。");
-  }
-  return { version: 1, appId: target.appId, chatId: target.chatId, chatType: target.chatType,
-    setBy: typeof target.setBy === "string" ? target.setBy : "",
-    setAt: typeof target.setAt === "string" ? target.setAt : "" };
-}
-
-/** Absent, or stored under another App ID, both mean "no target": pushing stays disabled. */
-export async function loadPushTarget(stateDir: string, appId: string): Promise<PushTarget | undefined> {
-  try {
-    const target = validatePushTarget(await readPrivateJson(join(stateDir, "push-target.json")));
-    return target.appId === appId ? target : undefined;
-  } catch (error) { if (isMissing(error)) return undefined; throw error; }
-}
-
-export async function savePushTarget(stateDir: string, target: PushTarget | undefined): Promise<void> {
-  const path = join(stateDir, "push-target.json");
-  if (target) await writePrivateJson(path, target);
-  else await rm(path, { force: true });
-}
-
-/** Add ignore before any credential is created; never modify global Git configuration. */
-export async function prepareState(cwd: string, configDirName: string): Promise<string> {
-  const parent = join(cwd, configDirName);
+async function ensureIgnore(parent: string): Promise<void> {
   await mkdir(parent, { recursive: true });
   if ((await lstat(parent)).isSymbolicLink()) throw new Error("项目配置目录不能是符号链接。");
   const ignore = join(parent, ".gitignore");
@@ -122,9 +62,402 @@ export async function prepareState(cwd: string, configDirName: string): Promise<
     try { await handle.writeFile(`${content && !content.endsWith("\n") ? "\n" : ""}/lark-bot/\n`); }
     finally { await handle.close(); }
   }
+}
+
+/** Add ignore before any credential is created; never modify global Git configuration. */
+export async function prepareState(cwd: string, configDirName: string): Promise<string> {
+  const parent = join(cwd, configDirName);
+  await mkdir(parent, { recursive: true });
+  if ((await lstat(parent)).isSymbolicLink()) throw new Error("项目配置目录不能是符号链接。");
+  await ensureIgnore(parent);
   const dir = join(parent, "lark-bot");
   await privateDir(dir);
   return dir;
+}
+
+const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+export function validateCommandSpec(value: unknown, label = ""): BotCommandConfig {
+  const spec = value as { argv?: unknown } | null;
+  if (!spec || typeof spec !== "object" || Array.isArray(spec) || !Array.isArray(spec.argv) ||
+    spec.argv.length === 0 || spec.argv.length > 64 ||
+    spec.argv.some((arg) => typeof arg !== "string" || !arg || arg.length > 4096 || arg.includes("\0"))) {
+    throw new Error(`机器人配置无效：命令${label ? ` ${label} ` : ""}的 argv 必须是非空字符串数组。`);
+  }
+  return { argv: [...spec.argv as string[]] };
+}
+
+export function validateCommands(value: unknown): Record<string, BotCommandConfig> {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("机器人配置无效：commands 必须是以命令名为键的对象。");
+  }
+  const commands: Record<string, BotCommandConfig> = {};
+  for (const [name, spec] of Object.entries(value)) {
+    if (!COMMAND_NAME.test(name)) throw new Error("机器人配置无效：命令名称只能包含字母、数字、下划线和连字符。");
+    commands[name] = validateCommandSpec(spec, name);
+  }
+  return commands;
+}
+
+export function validateConfig(value: unknown): BotConfig {
+  const c = value as {
+    version?: unknown; brand?: unknown; domain?: unknown; appId?: unknown; appSecret?: unknown;
+    enabled?: unknown; allowlist?: unknown; pushTarget?: unknown; commands?: unknown;
+  } | null;
+  if (!c || typeof c !== "object" || Array.isArray(c) ||
+    !["feishu", "lark"].includes(c.brand as string ?? "") ||
+    typeof c.appId !== "string" || !/^cli_[a-zA-Z0-9_-]+$/.test(c.appId) ||
+    typeof c.appSecret !== "string" || !c.appSecret.trim() || c.appSecret.length > 4096) {
+    throw new Error("机器人配置无效：请检查品牌、以 cli_ 开头的 App ID 和 App Secret。");
+  }
+  const brand = c.brand as "feishu" | "lark";
+  const domain: { domain?: "feishu" | "lark" } = c.domain === "feishu" || c.domain === "lark" ? { domain: c.domain } : {};
+  if (c.version === 1) {
+    return { version: 1, brand, ...domain, appId: c.appId, appSecret: c.appSecret };
+  }
+  if (c.version === 2) {
+    if (typeof c.enabled !== "boolean") throw new Error("机器人配置无效：enabled 必须为布尔值。");
+    if (!Array.isArray(c.allowlist) || c.allowlist.some((user) => typeof user !== "string" || !user || user.length > 256)) {
+      throw new Error("机器人配置无效：allowlist 必须是用户 ID 字符串数组。");
+    }
+    let pushTarget: PushTarget | null = null;
+    if (c.pushTarget !== null && c.pushTarget !== undefined) {
+      try { pushTarget = validatePushTarget(c.pushTarget); }
+      catch { throw new Error("机器人配置无效：pushTarget 格式无效。"); }
+    } else if (c.pushTarget === undefined) {
+      throw new Error("机器人配置无效：pushTarget 必须为对象或 null。");
+    }
+    return {
+      version: 2, brand, ...domain, appId: c.appId, appSecret: c.appSecret,
+      enabled: c.enabled, allowlist: [...new Set(c.allowlist as string[])].sort(), pushTarget,
+      commands: validateCommands(c.commands),
+    };
+  }
+  throw new Error("机器人配置无效：请检查品牌、以 cli_ 开头的 App ID 和 App Secret。");
+}
+
+export async function loadConfig(stateDir: string): Promise<BotConfig | undefined> {
+  try {
+    await checkStateDirs(stateDir);
+    return validateConfig(await readPrivateJson(join(stateDir, "config.json")));
+  } catch (error) { if (isMissing(error)) return undefined; throw error; }
+}
+
+/** Allowlisted senders are user open_ids only; group chats are never authorized as a unit. */
+export function validateAllowlist(value: unknown): { appId: string; users: string[] } {
+  const stored = value as { appId?: unknown; users?: unknown } | null;
+  if (!stored || typeof stored.appId !== "string" || !Array.isArray(stored.users) ||
+    stored.users.some((user) => typeof user !== "string" || !user)) throw new Error("allowlist.json 格式无效，请检查白名单文件。");
+  return { appId: stored.appId, users: stored.users as string[] };
+}
+
+export function validatePushTarget(value: unknown): PushTarget {
+  const target = value as Partial<PushTarget> | null;
+  if (!target || typeof target !== "object" || Array.isArray(target) || target.version !== 1 || typeof target.appId !== "string" || !target.appId ||
+    typeof target.chatId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(target.chatId) ||
+    (target.chatType !== "p2p" && target.chatType !== "group")) {
+    throw new Error("push-target.json 格式无效：请检查 appId、chatId 和 chatType。");
+  }
+  return { version: 1, appId: target.appId, chatId: target.chatId, chatType: target.chatType,
+    setBy: typeof target.setBy === "string" ? target.setBy : "",
+    setAt: typeof target.setAt === "string" ? target.setAt : "" };
+}
+
+async function readConfigIfExists(stateDir: string): Promise<BotConfig | undefined> {
+  try {
+    await checkStateDirs(stateDir);
+    return validateConfig(await readPrivateJson(join(stateDir, "config.json")));
+  } catch (error) { if (isMissing(error)) return undefined; throw error; }
+}
+
+async function readLegacyEnabled(stateDir: string, appId: string): Promise<boolean> {
+  try {
+    const value = await readPrivateJson(join(stateDir, "enabled.json")) as { appId?: unknown; enabled?: unknown } | null;
+    if (!value || typeof value !== "object" || typeof value.appId !== "string" || typeof value.enabled !== "boolean") {
+      throw new Error("enabled.json 格式无效，请检查自动监听配置。");
+    }
+    return value.appId === appId && value.enabled;
+  } catch (error) { if (isMissing(error)) return false; throw error; }
+}
+
+async function readLegacyAllowlist(stateDir: string, appId: string): Promise<string[]> {
+  try {
+    const stored = validateAllowlist(await readPrivateJson(join(stateDir, "allowlist.json")));
+    return stored.appId === appId ? [...new Set(stored.users)].sort() : [];
+  } catch (error) { if (isMissing(error)) return []; throw error; }
+}
+
+async function readLegacyPushTarget(stateDir: string, appId: string): Promise<PushTarget | null> {
+  try {
+    const target = validatePushTarget(await readPrivateJson(join(stateDir, "push-target.json")));
+    return target.appId === appId ? target : null;
+  } catch (error) { if (isMissing(error)) return null; throw error; }
+}
+
+const LEGACY_FILES = ["enabled.json", "allowlist.json", "push-target.json"];
+
+const stateLocks = new Map<string, Promise<void>>();
+
+/** Serialize read-modify-write config updates in-process and across processes. */
+async function withStateLock<T>(stateDir: string, fn: () => Promise<T>): Promise<T> {
+  const previous = stateLocks.get(stateDir) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => current);
+  stateLocks.set(stateDir, tail);
+  await previous;
+  const lockDir = join(stateDir, ".config.lock");
+  let held = false;
+  try {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      try { await mkdir(lockDir, { mode: 0o700 }); held = true; break; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        try {
+          const stat = await lstat(lockDir);
+          if (Date.now() - stat.mtimeMs > 30_000) { await rm(lockDir, { recursive: true, force: true }); continue; }
+        } catch (inner) { if (!isMissing(inner)) throw inner; continue; }
+        if (Date.now() > deadline) throw new Error("配置更新繁忙，请稍后重试。");
+        await sleep(5 + Math.floor(Math.random() * 15));
+      }
+    }
+    return await fn();
+  } finally {
+    if (held) await rm(lockDir, { recursive: true, force: true }).catch(() => {});
+    release();
+    if (stateLocks.get(stateDir) === tail) stateLocks.delete(stateDir);
+  }
+}
+
+async function writeConfigAtomic(stateDir: string, config: BotConfigV2): Promise<void> {
+  await privateDir(stateDir);
+  const path = join(stateDir, "config.json");
+  const temp = `${path}.${randomUUID()}.tmp`;
+  let committed = false;
+  try {
+    const handle = await open(temp, "wx", 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(config, null, 2)}\n`, "utf8");
+      await handle.sync();
+    } finally { await handle.close(); }
+    await rename(temp, path);
+    committed = true;
+  } finally {
+    if (!committed) await unlink(temp).catch(() => {});
+  }
+  await chmod(path, 0o600).catch(() => {});
+}
+
+async function cleanupStaleTemps(stateDir: string): Promise<void> {
+  try {
+    for (const name of await readdir(stateDir)) {
+      if (/^config\.json\..*\.tmp$/.test(name)) await rm(join(stateDir, name), { force: true }).catch(() => {});
+    }
+  } catch (error) { if (!isMissing(error)) throw error; }
+}
+
+async function migrateConfigLocked(stateDir: string): Promise<BotConfigV2 | undefined> {
+  try { await checkStateDirs(stateDir); }
+  catch (error) { if (isMissing(error)) return undefined; throw error; }
+  let config: BotConfig | undefined;
+  try { config = validateConfig(await readPrivateJson(join(stateDir, "config.json"))); }
+  catch (error) { if (isMissing(error)) return undefined; throw error; }
+  if (config.version === 2) {
+    await privateDir(stateDir);
+    await ensureIgnore(dirname(stateDir));
+    await cleanupStaleTemps(stateDir);
+    return config;
+  }
+  // Validate every legacy sidecar before touching anything, so a corrupt file never yields a partial v2.
+  const enabled = await readLegacyEnabled(stateDir, config.appId);
+  const allowlist = await readLegacyAllowlist(stateDir, config.appId);
+  const pushTarget = await readLegacyPushTarget(stateDir, config.appId);
+  const migrated = validateConfig({
+    version: 2, brand: config.brand, ...(config.domain ? { domain: config.domain } : {}),
+    appId: config.appId, appSecret: config.appSecret, enabled, allowlist, pushTarget, commands: {},
+  }) as BotConfigV2;
+  await ensureIgnore(dirname(stateDir));
+  await writeConfigAtomic(stateDir, migrated);
+  for (const file of LEGACY_FILES) await rm(join(stateDir, file), { force: true }).catch(() => {});
+  await cleanupStaleTemps(stateDir);
+  return migrated;
+}
+
+/** Safely merge legacy v1 config and sidecars into the single v2 config.json. Idempotent. */
+export async function migrateConfig(stateDir: string): Promise<BotConfigV2 | undefined> {
+  try { await checkStateDirs(stateDir); }
+  catch (error) { if (isMissing(error)) return undefined; throw error; }
+  return withStateLock(stateDir, () => migrateConfigLocked(stateDir));
+}
+
+/** Atomic read-modify-write of the v2 config. Invalid mutations leave the file untouched. */
+export async function updateConfig(
+  stateDir: string,
+  mutate: (config: BotConfigV2) => BotConfigV2 | void,
+): Promise<BotConfigV2> {
+  return withStateLock(stateDir, async () => {
+    const current = await migrateConfigLocked(stateDir);
+    if (!current) throw new Error("机器人配置不存在，请先连接机器人。");
+    const draft = JSON.parse(JSON.stringify(current)) as BotConfigV2;
+    const returned = mutate(draft);
+    const next = validateConfig(returned ?? draft);
+    if (next.version !== 2) throw new Error("机器人配置无效：仅支持 version 2。");
+    if (JSON.stringify(next) !== JSON.stringify(current)) await writeConfigAtomic(stateDir, next);
+    await cleanupStaleTemps(stateDir);
+    return next;
+  });
+}
+
+export async function updateCommands(
+  stateDir: string, name: string, argv: unknown, appId?: string,
+): Promise<BotConfigV2> {
+  if (!COMMAND_NAME.test(name)) throw new Error("命令名称无效：请使用字母、数字、下划线或连字符。");
+  const spec = validateCommandSpec({ argv }, name);
+  return updateConfig(stateDir, (config) => {
+    if (appId !== undefined && config.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
+    config.commands = { ...config.commands, [name]: spec };
+  });
+}
+
+/** Connect or replace credentials; a changed App ID never inherits authorization, target or enabled state. */
+export async function saveCredentials(
+  stateDir: string,
+  credentials: Pick<BotConfigV1, "brand" | "domain" | "appId" | "appSecret">,
+): Promise<BotConfigV2> {
+  const validated = validateConfig({
+    version: 1, brand: credentials.brand, appId: credentials.appId, appSecret: credentials.appSecret,
+    ...(credentials.domain ? { domain: credentials.domain } : {}),
+  }) as BotConfigV1;
+  return withStateLock(stateDir, async () => {
+    const existing = await migrateConfigLocked(stateDir);
+    const sameApp = existing?.appId === validated.appId;
+    const domain = validated.domain ?? (sameApp ? existing?.domain : undefined);
+    const next = validateConfig({
+      version: 2, brand: validated.brand, ...(domain ? { domain } : {}),
+      appId: validated.appId, appSecret: validated.appSecret,
+      enabled: sameApp ? existing!.enabled : false,
+      allowlist: sameApp ? existing!.allowlist : [],
+      pushTarget: sameApp ? existing!.pushTarget : null,
+      commands: existing?.commands ?? {},
+    }) as BotConfigV2;
+    await ensureIgnore(dirname(stateDir));
+    await writeConfigAtomic(stateDir, next);
+    for (const file of LEGACY_FILES) await rm(join(stateDir, file), { force: true }).catch(() => {});
+    await cleanupStaleTemps(stateDir);
+    return next;
+  });
+}
+
+export async function loadAllowlist(stateDir: string, appId: string): Promise<Set<string>> {
+  const config = await readConfigIfExists(stateDir);
+  if (config?.version === 2) return new Set(config.appId === appId ? config.allowlist : []);
+  try {
+    const stored = validateAllowlist(await readPrivateJson(join(stateDir, "allowlist.json")));
+    return new Set(stored.appId === appId ? stored.users : []);
+  } catch (error) { if (isMissing(error)) return new Set(); throw error; }
+}
+
+export async function saveAllowlist(stateDir: string, appId: string, users: Iterable<string>): Promise<void> {
+  const sorted = [...new Set(users)].sort();
+  const existing = await readConfigIfExists(stateDir);
+  if (existing?.version === 2) {
+    await updateConfig(stateDir, (config) => {
+      if (config.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
+      config.allowlist = sorted;
+    });
+    return;
+  }
+  await writePrivateJson(join(stateDir, "allowlist.json"), { appId, users: sorted });
+}
+
+export async function changeAllowlist(
+  stateDir: string, appId: string, mutate: (users: Set<string>) => void,
+): Promise<{ users: string[]; changed: boolean }> {
+  const existing = await readConfigIfExists(stateDir);
+  if (existing?.version === 2) {
+    let changed = false;
+    const updated = await updateConfig(stateDir, (config) => {
+      if (config.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
+      const users = new Set(config.allowlist);
+      const before = JSON.stringify([...users].sort());
+      mutate(users);
+      const after = [...users].sort();
+      if (JSON.stringify(after) !== before) { config.allowlist = after; changed = true; }
+    });
+    return { users: updated.allowlist, changed };
+  }
+  return withStateLock(stateDir, async () => {
+    let users: Set<string>;
+    try {
+      const stored = validateAllowlist(await readPrivateJson(join(stateDir, "allowlist.json")));
+      users = new Set(stored.appId === appId ? stored.users : []);
+    } catch (error) { if (isMissing(error)) users = new Set(); else throw error; }
+    const before = JSON.stringify([...users].sort());
+    mutate(users);
+    const after = [...users].sort();
+    if (JSON.stringify(after) === before) return { users: after, changed: false };
+    await writePrivateJson(join(stateDir, "allowlist.json"), { appId, users: after });
+    return { users: after, changed: true };
+  });
+}
+
+export async function loadPushTarget(stateDir: string, appId: string): Promise<PushTarget | undefined> {
+  const config = await readConfigIfExists(stateDir);
+  if (config?.version === 2) {
+    if (config.appId !== appId || !config.pushTarget || config.pushTarget.appId !== appId) return undefined;
+    return config.pushTarget;
+  }
+  try {
+    const target = validatePushTarget(await readPrivateJson(join(stateDir, "push-target.json")));
+    return target.appId === appId ? target : undefined;
+  } catch (error) { if (isMissing(error)) return undefined; throw error; }
+}
+
+export async function setPushTargetFor(stateDir: string, appId: string, target: PushTarget | undefined): Promise<void> {
+  const existing = await readConfigIfExists(stateDir);
+  if (existing?.version === 2) {
+    await updateConfig(stateDir, (config) => {
+      if (config.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
+      if (target && target.appId !== appId) throw new Error("推送目标不属于当前机器人。");
+      config.pushTarget = target ?? null;
+    });
+    return;
+  }
+  const path = join(stateDir, "push-target.json");
+  if (target) await writePrivateJson(path, target);
+  else await rm(path, { force: true });
+}
+
+export async function savePushTarget(stateDir: string, target: PushTarget | undefined, appId?: string): Promise<void> {
+  if (appId) { await setPushTargetFor(stateDir, appId, target); return; }
+  const existing = await readConfigIfExists(stateDir);
+  if (existing?.version === 2) {
+    await setPushTargetFor(stateDir, target?.appId ?? existing.appId, target);
+    return;
+  }
+  const path = join(stateDir, "push-target.json");
+  if (target) await writePrivateJson(path, target);
+  else await rm(path, { force: true });
+}
+
+export async function enabledForApp(stateDir: string, appId: string): Promise<boolean> {
+  const config = await readConfigIfExists(stateDir);
+  if (config?.version === 2) return config.appId === appId && config.enabled;
+  return readLegacyEnabled(stateDir, appId);
+}
+
+export async function setEnabledFor(stateDir: string, appId: string, enabled: boolean): Promise<void> {
+  const existing = await readConfigIfExists(stateDir);
+  if (existing?.version === 2) {
+    await updateConfig(stateDir, (config) => {
+      if (config.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
+      config.enabled = enabled;
+    });
+    return;
+  }
+  await writePrivateJson(join(stateDir, "enabled.json"), { appId, enabled });
 }
 
 type Lock = { pid: number; token: string };
@@ -132,7 +465,7 @@ async function probe(stateDir: string, lock: Lock): Promise<"live" | "dead" | "u
   let endpoint: Endpoint;
   try { endpoint = await readPrivateJson(join(stateDir, "push-endpoint.json"), false) as Endpoint; }
   catch (error) { return isMissing(error) ? "dead" : "unknown"; }
-  if (!endpoint || typeof endpoint.token !== "string" || endpoint.ownerToken !== lock.token ||
+  if (!endpoint || typeof endpoint.token !== "string" || typeof endpoint.ownerToken !== "string" || endpoint.ownerToken !== lock.token ||
     typeof endpoint.cwd !== "string" || typeof endpoint.appId !== "string" || typeof endpoint.socket !== "string" ||
     basename(endpoint.socket) !== "push.sock") return "unknown";
   try {

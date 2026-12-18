@@ -41,6 +41,42 @@ pi install -l git:github.com/fyang93/pi-lark-bot
 
 安装和连接不会自动监听。首次执行 `/lark-bot on` 后，此项目会记住开启状态；以后在已信任项目的交互式 Pi 中启动时自动尝试监听；监听的 Pi 退出后，仍在运行的其他 Pi 会自动接管，只要有一个 Pi 在运行就保持监听。`/lark-bot off` 关闭监听并取消自动启动。更换 App ID 不继承开启状态。
 
+## 项目配置
+
+每个项目的 `.pi/lark-bot/config.json`（v2）是唯一持久配置，包含品牌、凭据、启用状态、白名单、推送目标和固定聊天命令：
+
+```json
+{
+  "version": 2,
+  "brand": "feishu",
+  "domain": "feishu",
+  "appId": "cli_xxx",
+  "appSecret": "…",
+  "enabled": true,
+  "allowlist": ["ou_xxx"],
+  "pushTarget": null,
+  "commands": {
+    "status": { "argv": ["git", "status"] }
+  }
+}
+```
+
+- `/lark-bot off` 只把 `enabled` 改为 `false`；`/lark-bot on` 成功后改为 `true`。切换 App ID 或重新 `link` 会重置 `enabled`、`allowlist` 和 `pushTarget`，不会继承旧应用的授权或推送目标，但保留 `commands`。
+- 旧版 v1 的 `enabled.json`、`allowlist.json`、`push-target.json` 会在下次启动或执行 `/lark-bot` 时原子合并进 `config.json` 并删除；任一旧文件损坏或非法都会整体拒绝迁移并保留原文件。`commands` 不再使用独立的 `lark-commands.json`。
+- 配置更新采用加锁的读改写和原子重命名；目录权限为 `0700`，文件权限为 `0600`。读取时拒绝符号链接和超过 4 MiB 的文件，错误信息不会包含凭据。
+
+### 固定聊天命令
+
+在 `commands` 中配置唯一键名和固定 `argv`，例如 `status: { "argv": ["git", "status"] }` 后，授权用户发送精确的 `/status` 即可执行：
+
+- 直接以 `argv` 启动进程，`shell: false`；不会经过 shell、模型，也不会附加任何用户参数。
+- 命令的标准输出会作为原消息回复发送；空输出会回复无输出提示，非零退出、超时、输出超限或启动失败也会回复脱敏后的错误。
+- `/status extra`、引用消息、富文本资源或附件都不会执行命令，也不会回落到 AI 或普通消息通道。
+- 内置 `/new`、`/stop`、`/model` 优先且行为不变；普通文本（即使包含 `/status` 字样）仍交给 Pi。
+- 命令复用原有授权、消息去重和群聊 @ 过滤；未授权用户不会触发执行。
+- 修改 `config.json` 后无需重启即可热更新命令和授权状态；改为 `"enabled": false` 会关闭监听并忽略后续消息。
+- 单次命令默认超时 15 秒、stdout/stderr 合计输出上限 64 KiB；超时、超限或停止监听时会回收整个子进程组。输出会脱敏当前 App Secret、敏感环境变量值及常见 `secret=`/`token=` 形式，但命令本身仍应避免打印敏感信息。
+
 ## 开放平台设置
 
 在 [飞书开放平台](https://open.feishu.cn/app) 或 [Lark 开放平台](https://open.larksuite.com/app) 确认：
@@ -119,7 +155,7 @@ Lark / 飞书品牌与应用的长连接区域可能不同。仅当长连接地�
 
 **同一个应用不要在多个项目或机器上同时监听**，否则消息可能被其他实例接收。仍有问题时，查看本机 pi 的提示、机器人的对话标签页和开放平台的事件/API 日志。
 
-凭据、白名单、附件和会话历史保存在项目的 `.pi/lark-bot/`，自动排除在 Git 之外。内容为本地明文，请勿分享或提交该目录。
+凭据、启用状态、白名单、推送目标和聊天命令保存在项目的 `.pi/lark-bot/config.json`；附件、去重记录和会话历史也在 `.pi/lark-bot/`，自动排除在 Git 之外。内容为本地明文，请勿分享或提交该目录。
 
 ## 调试日志
 
