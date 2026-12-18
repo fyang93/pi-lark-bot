@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   changeAllowlist, loadAllowlist, loadConfig, loadPushTarget, migrateConfig, prepareState,
-  readPrivateJson, saveCredentials, setEnabledFor, setPushTargetFor, updateCommands, updateConfig, writePrivateJson,
+  readPrivateJson, saveCredentials, setEnabledFor, setPushTargetFor, updateConfig, writePrivateJson,
 } from "../src/storage.ts";
 
 const SECRET = "SYNTHETIC_SECRET_ALPHA_NOT_REAL";
@@ -179,7 +179,7 @@ test("migration ignores foreign App ID sidecars and relinking resets auth while 
 
     const linked = await saveCredentials(stateDir, { brand: "lark", appId: "cli_synthetic_alpha", appSecret: SECRET });
     assert.equal(linked.domain, undefined);
-    const updated = await updateCommands(stateDir, "lint", ["bun", "run", "lint"]);
+    const updated = await updateConfig(stateDir, (config) => { config.commands.lint = { argv: ["bun", "run", "lint"] }; });
     assert.deepEqual(updated.commands, { lint: { argv: ["bun", "run", "lint"] } });
     const relinked = await saveCredentials(stateDir, { brand: "lark", appId: "cli_synthetic_beta", appSecret: BETA_SECRET });
     assert.deepEqual(relinked, {
@@ -200,7 +200,7 @@ test("concurrent v2 writers preserve disjoint fields and invalid command updates
       changeAllowlist(stateDir, "cli_synthetic_alpha", (users) => { users.add("ou_beta000002"); }),
       setPushTargetFor(stateDir, "cli_synthetic_alpha", { version: 1, appId: "cli_synthetic_alpha", chatId: "oc_team_group", chatType: "group", setBy: "ou_beta000002", setAt: "2026-01-03T00:00:00.000Z" }),
       setEnabledFor(stateDir, "cli_synthetic_alpha", false),
-      updateCommands(stateDir, "build", ["bun", "run", "build"], "cli_synthetic_alpha"),
+      updateConfig(stateDir, (config) => { config.commands.build = { argv: ["bun", "run", "build"] }; }),
     ]);
     assert(results.every((result) => result.status === "fulfilled"), results.map((result) => result.status === "rejected" ? String(result.reason) : "ok").join(","));
     const final = await loadConfig(stateDir) as any;
@@ -213,9 +213,9 @@ test("concurrent v2 writers preserve disjoint fields and invalid command updates
       build: { argv: ["bun", "run", "build"] },
     });
     const bytesBefore = await readFile(join(stateDir, "config.json"), "utf8");
-    await assert.rejects(() => updateCommands(stateDir, "bad", []), (error: Error) => /argv/.test(error.message) && !error.message.includes(SECRET));
+    await assert.rejects(() => updateConfig(stateDir, (config) => { config.commands.bad = { argv: [] }; }), (error: Error) => /argv/.test(error.message) && !error.message.includes(SECRET));
     assert.equal(await readFile(join(stateDir, "config.json"), "utf8"), bytesBefore);
-    await assert.rejects(() => updateCommands(stateDir, "bad name", ["echo"]), /命令名称无效/);
+    await assert.rejects(() => updateConfig(stateDir, (config) => { config.commands["bad name"] = { argv: ["echo"] }; }), /命令名称无效/);
     assert(!(await readdir(stateDir)).some((name) => name.endsWith(".tmp") || name === ".config.lock"));
     assert.equal((await stat(stateDir)).mode & 0o777, 0o700);
     assert.equal((await stat(join(stateDir, "config.json"))).mode & 0o777, 0o600);

@@ -3,7 +3,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { CardUpdateRateLimit } from "./types.ts";
-import { changeAllowlist, isMissing, loadAllowlist, loadPushTarget, readConfigSnapshot, readPrivateJson, savePushTarget, writePrivateJson } from "./storage.ts";
+import { changeAllowlist, isMissing, loadAllowlist, loadPushTarget, readConfigSnapshot, readPrivateJson, setPushTargetFor, writePrivateJson } from "./storage.ts";
 import { MAX_PROMPT_BYTES, conversationKey, type BotCommandConfig, type BotConfig, type BotTransport, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
 
@@ -261,25 +261,13 @@ export class BotController {
     if (this.active) return;
     if (this.stopping) throw new Error("Lark 控制端正在停止，请稍后重试。");
     if (this.options.config.version === 2 && !this.options.config.enabled) return;
-    let boundAppId: string | undefined;
     try {
       const stored = await readPrivateJson(join(this.options.stateDir, "seen.json")) as { appId: string; ids: string[] };
       if (!stored || !Array.isArray(stored.ids) || stored.ids.some((x) => typeof x !== "string")) throw new Error("seen.json 格式无效，请检查消息去重记录。");
-      boundAppId = stored.appId;
       if (stored.appId === this.options.config.appId) this.seen = new Set(stored.ids.slice(-10_000));
     } catch (error) { if (!isMissing(error)) throw error; }
-    const bindingMismatch = this.options.config.version === 2 && boundAppId !== undefined && boundAppId !== this.options.config.appId;
-    if (bindingMismatch) {
-      // A manually edited App ID never inherits authorization or push state.
-      this.allowlist = new Set();
-      this.pushTarget = undefined;
-    } else {
-      this.allowlist = await loadAllowlist(this.options.stateDir, this.options.config.appId);
-      this.pushTarget = await loadPushTarget(this.options.stateDir, this.options.config.appId);
-    }
-    if (this.options.config.version === 2 && boundAppId === undefined) {
-      await writePrivateJson(join(this.options.stateDir, "seen.json"), { appId: this.options.config.appId, ids: [] }).catch(() => {});
-    }
+    this.allowlist = await loadAllowlist(this.options.stateDir, this.options.config.appId);
+    this.pushTarget = await loadPushTarget(this.options.stateDir, this.options.config.appId);
     if (this.stopping) throw new Error("Lark 控制端在启动期间已停止。");
     this.active = true;
     this.startupGate = new Promise<void>((resolve) => { this.openStartupGate = resolve; });
@@ -658,7 +646,7 @@ export class BotController {
   }
 
   async setPushTarget(target: PushTarget | undefined): Promise<void> {
-    await savePushTarget(this.options.stateDir, target, this.options.config.appId);
+    await setPushTargetFor(this.options.stateDir, this.options.config.appId, target);
     this.pushTarget = target;
     this.options.onNotice?.(target
       ? `已将${target.chatType === "group" ? "群聊" : "私聊"} ${target.chatId} 设为 Lark 推送目标。`
@@ -734,7 +722,12 @@ export class BotController {
       if (secret.length >= 1) output = output.split(secret).join("[REDACTED]");
     }
     output = output
-      .replace(/\b(Bearer|Basic)\s+[^\s"'`;,<>]+/gi, "$1 [REDACTED]")
+      .replace(/\bBearer\s+[^\s"'`;,<>]+/gi, "Bearer [REDACTED]")
+      .replace(/\bBasic\s+([A-Za-z0-9+/=]+)/g, (match, token: string) => {
+        let decoded = "";
+        try { decoded = Buffer.from(token, "base64").toString("utf8"); } catch { /* ignore */ }
+        return token.length >= 8 && /^[^:\s]+:[^\s]+$/.test(decoded) ? "Basic [REDACTED]" : match;
+      })
       .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[REDACTED]")
       .replace(/(["']?(?:[A-Za-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key|apikey|authorization|bearer|cookie|credential|private[_-]?key|session)[A-Za-z0-9_-]*)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,"'&;]+)/gi, "$1[REDACTED]");
     return output;

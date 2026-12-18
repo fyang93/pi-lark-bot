@@ -23,6 +23,8 @@ if (mode === "echo") {
     "X-Api-Key: HEADER-SECRET-444",
     "https://example.invalid/cb?token=QUERY-SECRET-555&ok=1",
     "Basic dXNlcjpwYXNz",
+    "Basic EPS: 1.23",
+    "Basic Analysis",
   ].join("\n") + "\n");
 } else if (mode === "leaky-fail") {
   process.stdout.write(`OUTPART-TOKEN ${args.join(",")}\n`);

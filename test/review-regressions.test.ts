@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { watch } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -8,7 +9,7 @@ import { promisify } from "node:util";
 import { BotController } from "../src/controller.ts";
 import { LarkTransport, type LarkSdk } from "../src/lark.ts";
 import {
-  changeAllowlist, loadConfig, migrateConfig, readPrivateJson, saveCredentials,
+  changeAllowlist, loadConfig, migrateConfig, readConfigSnapshot, readPrivateJson, saveCredentials,
   setEnabledFor, setPushTargetFor, writePrivateJson,
 } from "../src/storage.ts";
 import type { BotConfigV2, BotTransport, ConversationWorker, IncomingMessage, ModelSpec, PushTarget, WorkerFactory } from "../src/types.ts";
@@ -413,6 +414,8 @@ test("redaction covers Bearer, Basic, JSON/query token fields and API keys in su
     await bot.drain();
     const reply = transport.sends.find((send) => send.replyTo === "creds")!.text;
     assert(reply.includes("plain-ok"));
+    assert(reply.includes("Basic EPS: 1.23"), "ordinary financial text must not be over-redacted");
+    assert(reply.includes("Basic Analysis"));
     assert(!reply.includes("eyJhbGciOiJIUzI1NiJ9"));
     assert(!reply.includes("payload.sig"));
     assert(!reply.includes("TOK-SECRET-111"));
@@ -425,32 +428,22 @@ test("redaction covers Bearer, Basic, JSON/query token fields and API keys in su
   } finally { await bot.stop(); await rm(env.root, { recursive: true, force: true }); }
 });
 
-test("manual App ID edit resets enabled/allowlist/pushTarget on migration and preserves commands", async () => {
+test("direct config edits are authoritative; only explicit relink resets app-owned state", async () => {
   const env = await setupProject();
-  await migrateConfig(env.stateDir); // establishes the binding for cli_review
-  const initial = await loadConfig(env.stateDir) as BotConfigV2;
-  await writePrivateJson(env.configPath, { ...initial, enabled: true, allowlist: ["ou_alice"],
-    pushTarget: { version: 1, appId: "cli_review", chatId: "oc_old", chatType: "group", setBy: "", setAt: "" },
-    commands: { ping: { argv: ["echo", "fixed"] } } });
-  await migrateConfig(env.stateDir);
-  assert.equal((await loadConfig(env.stateDir) as BotConfigV2).allowlist.length, 1);
-  // Direct manual edit changes only appId and leaves old authorization/enabled fields in the JSON.
-  await writePrivateJson(env.configPath, {
+  const edited = {
     version: 2, brand: "feishu", domain: "feishu", appId: "cli_new", appSecret: "NEW-SECRET",
     enabled: true, allowlist: ["ou_alice"],
-    pushTarget: { version: 1, appId: "cli_review", chatId: "oc_old", chatType: "group", setBy: "", setAt: "" },
+    pushTarget: { version: 1, appId: "cli_new", chatId: "oc_old", chatType: "group", setBy: "", setAt: "" },
     commands: { ping: { argv: ["echo", "fixed"] } },
-  });
-  const reset = await migrateConfig(env.stateDir) as BotConfigV2;
-  assert.equal(reset.appId, "cli_new");
-  assert.equal(reset.enabled, false);
-  assert.deepEqual(reset.allowlist, []);
-  assert.equal(reset.pushTarget, null);
-  assert.deepEqual(reset.commands, { ping: { argv: ["echo", "fixed"] } });
-  assert.equal(reset.appSecret, "NEW-SECRET");
-  const final = await loadConfig(env.stateDir) as BotConfigV2;
-  assert.equal(final.enabled, false);
-  assert.deepEqual(final.allowlist, []);
+  };
+  await writePrivateJson(env.configPath, edited);
+  const migrated = await migrateConfig(env.stateDir) as BotConfigV2;
+  assert.equal(migrated.appId, "cli_new");
+  assert.equal(migrated.enabled, true);
+  assert.deepEqual(migrated.allowlist, ["ou_alice"]);
+  assert.equal(migrated.pushTarget?.chatId, "oc_old");
+  assert.deepEqual(migrated.commands, { ping: { argv: ["echo", "fixed"] } });
+  assert.equal((await loadConfig(env.stateDir) as BotConfigV2).appId, "cli_new");
   await rm(env.root, { recursive: true, force: true });
 });
 
@@ -560,4 +553,37 @@ test("real Lark post parsing with special attachment filenames never lets a conf
     assert.equal(workers.calls.length, 1, "ordinary post still reaches the model");
     assert(workers.calls[0]!.text.includes("please describe /ping in words"));
   } finally { await bot.stop(); await rm(env.root, { recursive: true, force: true }); }
+});
+
+
+test("reading a 0600 config never chmods it again, so hot reload cannot self-trigger", async () => {
+  const env = await setupProject();
+  await chmod(env.configPath, 0o600);
+  const old = new Date(Date.now() - 5_000);
+  await utimes(env.configPath, old, old);
+  const before = await stat(env.configPath);
+  const config = await loadConfig(env.stateDir) as BotConfigV2;
+  config.commands = { ping: { argv: commandArgv(env.log, "echo", "fixed") } };
+  await writePrivateJson(env.configPath, config);
+  await chmod(env.configPath, 0o600);
+  const writeTime = new Date(Date.now() - 1_000);
+  await utimes(env.configPath, writeTime, writeTime);
+  const snap = await readConfigSnapshot(env.stateDir);
+  assert(snap);
+  const afterRead = await stat(env.configPath);
+  assert.equal(afterRead.mtimeMs, writeTime.getTime(), "read must not touch mtime when mode is already 0600");
+  const transport = new FakeTransport();
+  const bot = new BotController({ config: await loadConfig(env.stateDir) as BotConfigV2, stateDir: env.stateDir,
+    transport, workers: new FakeWorkers(), projectDir: env.project });
+  let writes = 0;
+  const events: string[] = [];
+  const watcher = watch(env.stateDir, (_event, filename) => { if (!filename || String(filename) === "config.json") { writes++; events.push(String(filename)); } });
+  try {
+    await bot.start();
+    const next = await loadConfig(env.stateDir) as BotConfigV2;
+    next.commands = { ping: { argv: commandArgv(env.log, "echo", "V2") } };
+    await writePrivateJson(env.configPath, next);
+    await wait(400);
+    assert(writes <= 4, `expected one config change to produce a bounded event count, got ${writes}: ${events.join(",")}`);
+  } finally { watcher.close(); await bot.stop(); await rm(env.root, { recursive: true, force: true }); }
 });
