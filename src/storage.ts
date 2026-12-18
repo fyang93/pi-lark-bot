@@ -292,20 +292,29 @@ export async function migrateConfig(stateDir: string): Promise<BotConfigV2 | und
   return withStateLock(stateDir, () => migrateConfigLocked(stateDir));
 }
 
+async function updateConfigLocked(
+  stateDir: string,
+  mutate: (config: BotConfigV2) => BotConfigV2 | void,
+): Promise<BotConfigV2 | undefined> {
+  const current = await migrateConfigLocked(stateDir);
+  if (!current) return undefined;
+  const draft = JSON.parse(JSON.stringify(current)) as BotConfigV2;
+  const returned = mutate(draft);
+  const next = validateConfig(returned ?? draft);
+  if (next.version !== 2) throw new Error("机器人配置无效：仅支持 version 2。");
+  if (JSON.stringify(next) !== JSON.stringify(current)) await writeConfigAtomic(stateDir, next);
+  await cleanupStaleTemps(stateDir);
+  return next;
+}
+
 /** Atomic read-modify-write of the v2 config. Invalid mutations leave the file untouched. */
 export async function updateConfig(
   stateDir: string,
   mutate: (config: BotConfigV2) => BotConfigV2 | void,
 ): Promise<BotConfigV2> {
   return withStateLock(stateDir, async () => {
-    const current = await migrateConfigLocked(stateDir);
-    if (!current) throw new Error("机器人配置不存在，请先连接机器人。");
-    const draft = JSON.parse(JSON.stringify(current)) as BotConfigV2;
-    const returned = mutate(draft);
-    const next = validateConfig(returned ?? draft);
-    if (next.version !== 2) throw new Error("机器人配置无效：仅支持 version 2。");
-    if (JSON.stringify(next) !== JSON.stringify(current)) await writeConfigAtomic(stateDir, next);
-    await cleanupStaleTemps(stateDir);
+    const next = await updateConfigLocked(stateDir, mutate);
+    if (!next) throw new Error("机器人配置不存在，请先连接机器人。");
     return next;
   });
 }
@@ -361,34 +370,38 @@ export async function loadAllowlist(stateDir: string, appId: string): Promise<Se
 
 export async function saveAllowlist(stateDir: string, appId: string, users: Iterable<string>): Promise<void> {
   const sorted = [...new Set(users)].sort();
-  const existing = await readConfigIfExists(stateDir);
-  if (existing?.version === 2) {
-    await updateConfig(stateDir, (config) => {
-      if (config.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
-      config.allowlist = sorted;
-    });
-    return;
-  }
-  await writePrivateJson(join(stateDir, "allowlist.json"), { appId, users: sorted });
+  await withStateLock(stateDir, async () => {
+    const current = await migrateConfigLocked(stateDir);
+    if (current) {
+      if (current.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
+      const next = validateConfig({ ...current, allowlist: sorted }) as BotConfigV2;
+      if (JSON.stringify(next) !== JSON.stringify(current)) await writeConfigAtomic(stateDir, next);
+      await cleanupStaleTemps(stateDir);
+      return;
+    }
+    await writePrivateJson(join(stateDir, "allowlist.json"), { appId, users: sorted });
+  });
 }
 
 export async function changeAllowlist(
   stateDir: string, appId: string, mutate: (users: Set<string>) => void,
 ): Promise<{ users: string[]; changed: boolean }> {
-  const existing = await readConfigIfExists(stateDir);
-  if (existing?.version === 2) {
-    let changed = false;
-    const updated = await updateConfig(stateDir, (config) => {
-      if (config.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
-      const users = new Set(config.allowlist);
+  return withStateLock(stateDir, async () => {
+    const current = await migrateConfigLocked(stateDir);
+    if (current) {
+      if (current.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
+      const users = new Set(current.allowlist);
       const before = JSON.stringify([...users].sort());
       mutate(users);
       const after = [...users].sort();
-      if (JSON.stringify(after) !== before) { config.allowlist = after; changed = true; }
-    });
-    return { users: updated.allowlist, changed };
-  }
-  return withStateLock(stateDir, async () => {
+      const changed = JSON.stringify(after) !== before;
+      if (changed) {
+        const next = validateConfig({ ...current, allowlist: after }) as BotConfigV2;
+        await writeConfigAtomic(stateDir, next);
+      }
+      await cleanupStaleTemps(stateDir);
+      return { users: after, changed };
+    }
     let users: Set<string>;
     try {
       const stored = validateAllowlist(await readPrivateJson(join(stateDir, "allowlist.json")));
@@ -415,31 +428,38 @@ export async function loadPushTarget(stateDir: string, appId: string): Promise<P
   } catch (error) { if (isMissing(error)) return undefined; throw error; }
 }
 
+async function applyPushTargetLocked(
+  stateDir: string, current: BotConfigV2, appId: string, target: PushTarget | undefined,
+): Promise<void> {
+  if (current.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
+  if (target && target.appId !== appId) throw new Error("推送目标不属于当前机器人。");
+  const next = validateConfig({ ...current, pushTarget: target ?? null }) as BotConfigV2;
+  if (JSON.stringify(next) !== JSON.stringify(current)) await writeConfigAtomic(stateDir, next);
+  await cleanupStaleTemps(stateDir);
+}
+
 export async function setPushTargetFor(stateDir: string, appId: string, target: PushTarget | undefined): Promise<void> {
-  const existing = await readConfigIfExists(stateDir);
-  if (existing?.version === 2) {
-    await updateConfig(stateDir, (config) => {
-      if (config.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
-      if (target && target.appId !== appId) throw new Error("推送目标不属于当前机器人。");
-      config.pushTarget = target ?? null;
-    });
-    return;
-  }
-  const path = join(stateDir, "push-target.json");
-  if (target) await writePrivateJson(path, target);
-  else await rm(path, { force: true });
+  await withStateLock(stateDir, async () => {
+    const current = await migrateConfigLocked(stateDir);
+    if (current) { await applyPushTargetLocked(stateDir, current, appId, target); return; }
+    const path = join(stateDir, "push-target.json");
+    if (target) await writePrivateJson(path, target);
+    else await rm(path, { force: true });
+  });
 }
 
 export async function savePushTarget(stateDir: string, target: PushTarget | undefined, appId?: string): Promise<void> {
-  if (appId) { await setPushTargetFor(stateDir, appId, target); return; }
-  const existing = await readConfigIfExists(stateDir);
-  if (existing?.version === 2) {
-    await setPushTargetFor(stateDir, target?.appId ?? existing.appId, target);
-    return;
-  }
-  const path = join(stateDir, "push-target.json");
-  if (target) await writePrivateJson(path, target);
-  else await rm(path, { force: true });
+  await withStateLock(stateDir, async () => {
+    const current = await migrateConfigLocked(stateDir);
+    if (current) {
+      const owner = appId ?? target?.appId ?? current.appId;
+      await applyPushTargetLocked(stateDir, current, owner, target);
+      return;
+    }
+    const path = join(stateDir, "push-target.json");
+    if (target) await writePrivateJson(path, target);
+    else await rm(path, { force: true });
+  });
 }
 
 export async function enabledForApp(stateDir: string, appId: string): Promise<boolean> {
@@ -449,15 +469,17 @@ export async function enabledForApp(stateDir: string, appId: string): Promise<bo
 }
 
 export async function setEnabledFor(stateDir: string, appId: string, enabled: boolean): Promise<void> {
-  const existing = await readConfigIfExists(stateDir);
-  if (existing?.version === 2) {
-    await updateConfig(stateDir, (config) => {
-      if (config.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
-      config.enabled = enabled;
-    });
-    return;
-  }
-  await writePrivateJson(join(stateDir, "enabled.json"), { appId, enabled });
+  await withStateLock(stateDir, async () => {
+    const current = await migrateConfigLocked(stateDir);
+    if (current) {
+      if (current.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
+      const next = validateConfig({ ...current, enabled }) as BotConfigV2;
+      if (JSON.stringify(next) !== JSON.stringify(current)) await writeConfigAtomic(stateDir, next);
+      await cleanupStaleTemps(stateDir);
+      return;
+    }
+    await writePrivateJson(join(stateDir, "enabled.json"), { appId, enabled });
+  });
 }
 
 type Lock = { pid: number; token: string };

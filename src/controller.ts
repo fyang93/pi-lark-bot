@@ -178,6 +178,8 @@ export interface ControllerOptions {
   commandMaxOutputBytes?: number;
   /** Project working directory for configured commands; derived from stateDir when omitted. */
   projectDir?: string;
+  /** Called once when the controller stops, including self-stop after config failure. */
+  onStopped?: () => void;
 }
 
 /** Pushes are unsolicited, so bound both their size and their rate. */
@@ -220,7 +222,8 @@ function command(text: string): BotCommand | undefined {
 }
 
 interface ConfiguredCommandMatch { name: string; exact: boolean; def: BotCommandConfig }
-interface UserCommandResult { ok: boolean; output: string; stderr?: string; error?: string; truncated?: boolean }
+type UserCommandFailure = "invalid" | "spawn" | "timeout" | "limit" | "exit" | "aborted";
+type UserCommandResult = { ok: true; output: string } | { ok: false; failure: UserCommandFailure };
 
 export class BotController {
   private active = false;
@@ -246,6 +249,8 @@ export class BotController {
   private configFingerprint?: string;
   private configReloadTimer?: NodeJS.Timeout;
   private configReloadTail: Promise<void> = Promise.resolve();
+  private startupGate?: Promise<void>;
+  private openStartupGate?: () => void;
   constructor(private options: ControllerOptions) { this.onError = options.onError ?? (() => {}); }
   get status() { return { active: this.active, connection: this.options.transport.state ?? (this.active ? "connected" : "stopped"), users: this.users.size,
     allowlisted: this.allowlist.size, sessions: this.options.workers.list?.() ?? [],
@@ -266,6 +271,8 @@ export class BotController {
     this.pushTarget = await loadPushTarget(this.options.stateDir, this.options.config.appId);
     if (this.stopping) throw new Error("Lark 控制端在启动期间已停止。");
     this.active = true;
+    this.startupGate = new Promise<void>((resolve) => { this.openStartupGate = resolve; });
+    const openGate = () => { const open = this.openStartupGate; this.openStartupGate = undefined; open?.(); };
     try {
       await this.options.transport.start((message) => this.receive(message));
       if (!this.active || this.stopping) {
@@ -273,14 +280,46 @@ export class BotController {
         await this.options.transport.stop();
         throw new Error("Lark 控制端在建立连接期间已停止。");
       }
-    } catch (error) { await this.stop(); throw error; }
+      // Re-read the authoritative config after handshake so changes made during
+      // startup cannot be missed by a cached allowlist or command snapshot.
+      await this.reloadConfigAtStartup();
+      if (!this.active || this.stopping) throw new Error("Lark 控制端在建立连接期间已停止。");
+    } catch (error) {
+      openGate();
+      await this.stop().catch(() => {});
+      throw error;
+    } finally {
+      openGate();
+      this.startupGate = undefined;
+    }
     await this.startConfigWatch();
     this.options.onStatus?.();
   }
 
+  private effectivePushTarget(config: BotConfig): PushTarget | undefined {
+    if (config.version !== 2) return undefined;
+    return config.pushTarget && config.pushTarget.appId === config.appId ? config.pushTarget : undefined;
+  }
+
+  private async reloadConfigAtStartup(): Promise<void> {
+    if (this.options.config.version !== 2) return;
+    let loaded: BotConfig;
+    try {
+      loaded = validateConfig(await readPrivateJson(join(this.options.stateDir, "config.json")));
+    } catch {
+      throw new Error("机器人配置缺失或无效，已取消启动。");
+    }
+    if (loaded.version !== 2) throw new Error("机器人配置已损坏或降级，已取消启动。");
+    if (loaded.appId !== this.options.config.appId) throw new Error("机器人配置的 App ID 已变化，请重新执行 /lark-bot on。");
+    if (!loaded.enabled) throw new Error("机器人配置已停用，已取消启动。");
+    this.options.config = loaded;
+    this.allowlist = new Set(loaded.allowlist);
+    this.pushTarget = this.effectivePushTarget(loaded);
+    try { this.configFingerprint = await this.fingerprintConfig(); } catch { this.configFingerprint = undefined; }
+  }
+
   private async startConfigWatch(): Promise<void> {
     if (this.options.config.version !== 2) return;
-    try { this.configFingerprint = await this.fingerprintConfig(); } catch { /* per-message sync will retry */ }
     try {
       const watcher = watch(this.options.stateDir, { persistent: false }, (_event, filename) => {
         if (filename && String(filename) !== "config.json") return;
@@ -318,8 +357,14 @@ export class BotController {
 
   private async reloadConfigOnce(): Promise<void> {
     if (this.options.config.version !== 2 || !this.active) return;
-    const fingerprint = await this.fingerprintConfig();
-    if (!fingerprint || fingerprint === this.configFingerprint) return;
+    let fingerprint: string | undefined;
+    try { fingerprint = await this.fingerprintConfig(); }
+    catch (error) { this.stopAfterConfigFailure(error); return; }
+    if (fingerprint === undefined) {
+      this.stopAfterConfigFailure(new Error("机器人配置缺失或无法验证，已停止监听。"));
+      return;
+    }
+    if (fingerprint === this.configFingerprint) return;
     this.configFingerprint = fingerprint;
     let loaded: BotConfig;
     try {
@@ -332,7 +377,7 @@ export class BotController {
     }
     this.options.config = loaded;
     this.allowlist = new Set(loaded.allowlist);
-    this.pushTarget = loaded.pushTarget ?? undefined;
+    this.pushTarget = this.effectivePushTarget(loaded);
     if (!loaded.enabled) {
       this.active = false;
       setImmediate(() => { void this.stop().catch(this.onError); });
@@ -347,6 +392,7 @@ export class BotController {
     if (message.chatType !== undefined && message.chatType !== "p2p" && message.chatType !== "group") return Promise.resolve();
     if (message.chatType === "group" && !message.mentionedBot) return Promise.resolve();
     const admission = this.admission.then(async () => {
+      if (this.startupGate) await this.startupGate;
       if (this.active && this.options.config.version === 2) await this.syncConfig().catch(this.onError);
       if (!this.active || this.seen.has(message.id)) return;
       this.seen.add(message.id);
@@ -367,8 +413,10 @@ export class BotController {
       if (!this.active) return;
       const key = conversationKey(message);
       const botCommand = command(message.text);
-      const configuredCommand = botCommand ? undefined : this.matchConfiguredCommand(message.text);
+      const configuredCommand = botCommand ? undefined : this.matchConfiguredCommand(message);
       const run = async () => {
+        if (!this.active) return;
+        if (this.options.config.version === 2) await this.syncConfig().catch(this.onError);
         if (!this.active) return;
         if (!await this.isAllowed(message)) {
           if (this.active) await this.options.transport.send(message.chatId,
@@ -381,9 +429,18 @@ export class BotController {
           await this.options.transport.send(message.chatId, unsupportedNote(message), message.id);
           return;
         }
-        if (botCommand) await this.executeCommand(message, key, botCommand);
-        else if (configuredCommand) await this.executeConfiguredCommand(message, configuredCommand);
-        else await this.execute(message);
+        if (botCommand) { await this.executeCommand(message, key, botCommand); return; }
+        if (configuredCommand) {
+          const current = this.matchConfiguredCommand(message);
+          if (!current || current.name !== configuredCommand.name || JSON.stringify(current.def.argv) !== JSON.stringify(configuredCommand.def.argv)) {
+            if (this.active) await this.options.transport.send(message.chatId,
+              `命令 /${configuredCommand.name} 的配置已变化或已删除，未执行旧任务。`, message.id);
+            return;
+          }
+          await this.executeConfiguredCommand(message, current);
+          return;
+        }
+        await this.execute(message);
       };
       // Interrupts must bypass the FIFO and its capacity limit, but not authorization.
       if (botCommand?.name === "stop") { await run(); return; }
@@ -411,7 +468,9 @@ export class BotController {
   private async isAllowed(message: IncomingMessage): Promise<boolean> {
     // The allowlist follows the human sender across direct and group chats.
     if (this.allowlist.has(message.userId)) return true;
-    // Keeping this fallback preserves BotController's use as a transport-agnostic library;
+    // A v2 config is authoritative: an absent sender is denied without an authorizer.
+    if (this.options.config.version === 2 && !this.options.authorizeUser) return false;
+    // Keeping this fallback preserves legacy v1 BotController use as a transport-agnostic library;
     // the production extension always supplies an interactive authorizer.
     if (!this.options.authorizeUser) return true;
     const existing = this.authorizations.get(message.userId);
@@ -487,6 +546,7 @@ export class BotController {
   /** Handle a card callback only when it belongs to a model picker we created. */
   async handleModelCardAction(messageId: string, chatId: string, operatorId: string | undefined, value: unknown): Promise<void> {
     await this.admission;
+    if (this.active && this.options.config.version === 2) await this.syncConfig().catch(this.onError);
     const card = this.modelCards.get(messageId), action = parseModelCardAction(value);
     if (!card || !action || card.chatId !== chatId || card.ownerId && card.ownerId !== operatorId ||
       !operatorId || !this.active || !this.allowlist.has(operatorId)) return;
@@ -640,10 +700,14 @@ export class BotController {
     return { ok: true, text: `已推送到${target.chatType === "group" ? "群聊" : "私聊"} ${target.chatId}。` };
   }
 
-  private matchConfiguredCommand(text: string): ConfiguredCommandMatch | undefined {
+  private matchConfiguredCommand(message: IncomingMessage): ConfiguredCommandMatch | undefined {
     const config = this.options.config;
     if (config.version !== 2) return undefined;
-    const match = text.trim().match(/^\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\s+([\s\S]*))?$/);
+    let text = message.text.trim();
+    // Rich post parsing appends attachment markers to the text; strip them only
+    // for command matching so attached commands are rejected instead of reaching AI.
+    if (message.resourceReferences?.length) text = text.replace(/\[图片\]|\[文件:[^\]]*\]/g, "").trim();
+    const match = text.match(/^\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\s+([\s\S]*))?$/);
     if (!match) return undefined;
     const name = match[1]!;
     const def = config.commands[name];
@@ -653,11 +717,13 @@ export class BotController {
 
   private redactOutput(text: string): string {
     let output = text;
-    const secrets = new Set<string>([this.options.config.appSecret]);
+    const secrets = new Set<string>();
+    const appSecret = this.options.config.appSecret;
+    if (appSecret) secrets.add(appSecret);
     for (const [key, value] of Object.entries(process.env)) {
-      if (value && value.length >= 6 && /(SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)/i.test(key)) secrets.add(value);
+      if (value && value.length >= 4 && /(SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|CREDENTIAL)/i.test(key)) secrets.add(value);
     }
-    for (const secret of secrets) if (secret.length >= 4) output = output.split(secret).join("[REDACTED]");
+    for (const secret of secrets) if (secret.length >= 1) output = output.split(secret).join("[REDACTED]");
     return output.replace(/((?:app_?secret|appsecret|tenant_access_token|access_token|authorization|api_?key|password|secret)\s*[:=]\s*)([^\s"'`]+)/gi, "$1[REDACTED]");
   }
 
@@ -678,9 +744,15 @@ export class BotController {
       const body = result.output.replace(/\s+$/u, "");
       reply = body || `命令 ${label} 已执行（无输出）。`;
     } else {
-      const body = result.output.replace(/\s+$/u, "");
-      const failure = [result.error, result.stderr?.replace(/\s+$/u, "")].filter((part) => part && part.trim()).join("\n");
-      reply = body ? `${body}\n\n⚠️ 命令 ${label} 执行失败：${failure || "未知错误"}` : `⚠️ 命令 ${label} 执行失败：${failure || "未知错误"}`;
+      const failure = ({
+        invalid: "命令配置无效。",
+        spawn: "命令启动失败，请检查配置或程序是否可用。",
+        timeout: "命令执行超时，已终止。",
+        limit: "命令输出超过上限，已终止。",
+        exit: "命令执行失败（非零退出）。",
+        aborted: "命令已停止。",
+      } as const)[result.failure];
+      reply = `⚠️ 命令 ${label} 执行失败：${failure}`;
     }
     try {
       const parts = splitText(reply);
@@ -695,7 +767,7 @@ export class BotController {
   private runUserCommand(definition: BotCommandConfig): Promise<UserCommandResult> {
     const argv = definition.argv;
     if (!Array.isArray(argv) || argv.length === 0 || argv.some((arg) => typeof arg !== "string" || !arg)) {
-      return Promise.resolve({ ok: false, output: "", error: "命令配置无效。" });
+      return Promise.resolve({ ok: false, failure: "invalid" });
     }
     const cwd = this.options.projectDir ?? dirname(dirname(this.options.stateDir));
     const timeoutMs = this.options.commandTimeoutMs ?? 15_000;
@@ -706,9 +778,8 @@ export class BotController {
         child = spawn(argv[0]!, argv.slice(1), {
           cwd, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: process.env,
         });
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        resolve({ ok: false, output: "", error: this.redactOutput(detail) });
+      } catch {
+        resolve({ ok: false, failure: "spawn" });
         return;
       }
       let stdout = Buffer.alloc(0), stderr = Buffer.alloc(0);
@@ -738,21 +809,13 @@ export class BotController {
       };
       child.stdout?.on("data", (chunk: Buffer) => append("out", chunk));
       child.stderr?.on("data", (chunk: Buffer) => append("err", chunk));
-      child.on("error", (error) => {
-        finish({ ok: false, output: this.redactOutput(stdout.toString("utf8")),
-          error: this.redactOutput(error instanceof Error ? error.message : String(error)) });
-      });
-      child.on("close", (code, signal) => {
-        if (aborted) { finish({ ok: false, output: "", error: "命令已停止。" }); return; }
-        const output = this.redactOutput(stdout.toString("utf8"));
-        const errorOutput = this.redactOutput(stderr.toString("utf8"));
-        if (timedOut) { finish({ ok: false, output, stderr: errorOutput, error: `命令超时（${timeoutMs}ms），已终止。` }); return; }
-        if (truncated) { finish({ ok: false, output, stderr: errorOutput, truncated: true, error: `命令输出超过上限（${maxBytes} 字节），已终止。` }); return; }
-        if (code !== 0) {
-          finish({ ok: false, output, stderr: errorOutput, error: `命令退出码 ${code ?? signal ?? "未知"}。` });
-          return;
-        }
-        finish({ ok: true, output });
+      child.on("error", () => { finish({ ok: false, failure: "spawn" }); });
+      child.on("close", (code) => {
+        if (aborted) { finish({ ok: false, failure: "aborted" }); return; }
+        if (timedOut) { finish({ ok: false, failure: "timeout" }); return; }
+        if (truncated) { finish({ ok: false, failure: "limit" }); return; }
+        if (code !== 0) { finish({ ok: false, failure: "exit" }); return; }
+        finish({ ok: true, output: this.redactOutput(stdout.toString("utf8")) });
       });
       timer = setTimeout(() => { timedOut = true; kill(); }, timeoutMs);
       timer.unref?.();
@@ -841,6 +904,8 @@ export class BotController {
       await this.drain();
       this.options.onStatus?.();
     })();
+    const onStopped = this.options.onStopped;
+    if (onStopped) queueMicrotask(() => { try { onStopped(); } catch (error) { this.onError(error); } });
     return this.stopping;
   }
 }

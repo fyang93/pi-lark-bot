@@ -61,7 +61,7 @@ pi install -l git:github.com/fyang93/pi-lark-bot
 }
 ```
 
-- `/lark-bot off` 只把 `enabled` 改为 `false`；`/lark-bot on` 成功后改为 `true`。切换 App ID 或重新 `link` 会重置 `enabled`、`allowlist` 和 `pushTarget`，不会继承旧应用的授权或推送目标，但保留 `commands`。
+- `/lark-bot off` 把 `enabled` 改为 `false`；`/lark-bot on` 在启动前写入 `true`，握手完成后会重新读取配置并确认启用状态与白名单。切换 App ID 会重置 `enabled`、`allowlist` 和 `pushTarget`，不会继承旧应用的授权或推送目标；同 App ID 重新 `link` 保留现有 `enabled`、`allowlist` 和 `pushTarget`。两种情况都保留 `commands`。
 - 旧版 v1 的 `enabled.json`、`allowlist.json`、`push-target.json` 会在下次启动或执行 `/lark-bot` 时原子合并进 `config.json` 并删除；任一旧文件损坏或非法都会整体拒绝迁移并保留原文件。`commands` 不再使用独立的 `lark-commands.json`。
 - 配置更新采用加锁的读改写和原子重命名；目录权限为 `0700`，文件权限为 `0600`。读取时拒绝符号链接和超过 4 MiB 的文件，错误信息不会包含凭据。
 
@@ -74,7 +74,7 @@ pi install -l git:github.com/fyang93/pi-lark-bot
 - `/status extra`、引用消息、富文本资源或附件都不会执行命令，也不会回落到 AI 或普通消息通道。
 - 内置 `/new`、`/stop`、`/model` 优先且行为不变；普通文本（即使包含 `/status` 字样）仍交给 Pi。
 - 命令复用原有授权、消息去重和群聊 @ 过滤；未授权用户不会触发执行。
-- 修改 `config.json` 后无需重启即可热更新命令和授权状态；改为 `"enabled": false` 会关闭监听并忽略后续消息。
+- 修改 `config.json` 后无需重启即可热更新命令、白名单和推送目标；改为 `"enabled": false`、配置损坏/缺失或切换 App ID 会停止监听并释放项目锁与推送端点，修复后重新 `/lark-bot on` 或其他 Pi 可接管。启动握手结束后会重新读取配置，期间被禁用或撤销的授权不会生效。
 - 单次命令默认超时 15 秒、stdout/stderr 合计输出上限 64 KiB；超时、超限或停止监听时会回收整个子进程组。输出会脱敏当前 App Secret、敏感环境变量值及常见 `secret=`/`token=` 形式，但命令本身仍应避免打印敏感信息。
 
 ## 开放平台设置

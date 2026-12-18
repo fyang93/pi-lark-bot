@@ -14,6 +14,20 @@ if (mode === "echo") {
   // no output on purpose
 } else if (mode === "secret") {
   process.stdout.write(`leaked=${args.join(",")}\n`);
+} else if (mode === "leaky-fail") {
+  process.stdout.write(`OUTPART-TOKEN ${args.join(",")}\n`);
+  process.stderr.write(`ERRPART-TOKEN ${args.join(",")}\n`);
+  process.exit(9);
+} else if (mode === "leaky-sleep") {
+  process.stdout.write(`OUTPART-TOKEN ${args.join(",")}\n`);
+  process.stderr.write(`ERRPART-TOKEN ${args.join(",")}\n`);
+  setTimeout(() => {}, 10_000);
+} else if (mode === "stderr-success") {
+  process.stdout.write(`GOOD-${args.join(",")}\n`);
+  process.stderr.write(`STDERR-MUST-NOT-APPEAR-${args.join(",")}\n`);
+} else if (mode === "leaky-large") {
+  process.stdout.write(`${args.join(",")}${"x".repeat(4096)}\n`);
+  process.stderr.write(`ERRPART-TOKEN ${args.join(",")}\n`);
 } else if (mode === "large") {
   process.stdout.write("x".repeat(Number(args[0] ?? 1000)));
 } else if (mode === "sleep") {

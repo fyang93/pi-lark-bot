@@ -124,7 +124,9 @@ test("command failures, empty output, extra args, quotes and attachments never r
     assert.deepEqual(transport.prepared, [], "configured commands never prepare quoted resources");
     const calls = await invocations(log);
     assert.deepEqual(calls.map((line) => line.mode).sort(), ["empty", "fail"], "only exact argument-free commands execute");
-    assert(transport.sends.find((send) => send.replyTo === "fail")?.text.includes("退出码 7"));
+    const failReply = transport.sends.find((send) => send.replyTo === "fail")!.text;
+    assert(failReply.includes("非零退出"));
+    assert(!failReply.includes("synthetic-error"));
     assert(transport.sends.find((send) => send.replyTo === "empty")?.text.includes("无输出"));
     assert(transport.sends.find((send) => send.replyTo === "extra")?.text.includes("不接受额外参数"));
     assert(transport.sends.find((send) => send.replyTo === "quote")?.text.includes("不接受引用或附件"));

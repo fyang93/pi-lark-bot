@@ -365,3 +365,121 @@ test("/lark-bot allow, deny and push edit project state without starting a liste
     assert.deepEqual(h.activeTools(), ["read", "bash", "lark_push"]);
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
+
+test("self-stopped listener releases lock and push endpoint; repair allows restart and takeover", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "lark-self-stop-"));
+  const env = { PATH: process.env.PATH, HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID, HERDR_BIN_PATH: process.env.HERDR_BIN_PATH };
+  let starts = 0;
+  t.mock.method(LarkTransport.prototype, "start", async () => { starts++; });
+  t.mock.method(LarkTransport.prototype, "stop", async () => {});
+  t.mock.method(LarkTransport.prototype, "send", async () => "m_1");
+  try {
+    await writeFile(join(cwd, "herdr"), '#!/bin/sh\necho "herdr 0.9.1"\n', { mode: 0o700 });
+    process.env.PATH = `${cwd}:${env.PATH}`;
+    process.env.HERDR_ENV = "1"; process.env.HERDR_PANE_ID = "w1:p0"; delete process.env.HERDR_BIN_PATH;
+    const stateDir = await prepareState(cwd, ".pi");
+    const configPath = join(stateDir, "config.json");
+    const valid = { version: 2, brand: "feishu", domain: "feishu", appId: "cli_test", appSecret: "secret",
+      enabled: true, allowlist: [], pushTarget: null, commands: {} };
+    await writePrivateJson(configPath, valid);
+    const h = harness(cwd); h.ctx.ui.confirm = async () => true;
+    await h.commands.get("lark-bot").handler("on", h.ctx);
+    assert.equal(starts, 1, h.messages.join("\n"));
+    assert.equal((await inspectLock(stateDir)).state, "running");
+    assert(await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => true));
+
+    // Invalid config (missing pushTarget) self-stops and must release lock + endpoint without persistence.
+    await writePrivateJson(configPath, {
+      version: 2, brand: "feishu", domain: "feishu", appId: "cli_test", appSecret: "secret",
+      enabled: true, allowlist: [], commands: {},
+    });
+    await waitForAsync(async () => (await inspectLock(stateDir)).state === "none" &&
+      !await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => true).catch(() => false));
+    // Off on the broken config still stops cleanly and reports the persistence failure without hanging.
+    await h.commands.get("lark-bot").handler("off", h.ctx);
+    assert(h.messages.at(-1)?.includes("stopped locally"), h.messages.at(-1));
+    assert.equal((await inspectLock(stateDir)).state, "none");
+    assert(await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => false).catch(() => true));
+
+    // Repair and restart from this Pi.
+    await writePrivateJson(configPath, valid);
+    await h.commands.get("lark-bot").handler("on", h.ctx);
+    assert.equal(starts, 2, h.messages.join("\n"));
+    assert.equal((await inspectLock(stateDir)).state, "running");
+
+    // Hot disable also releases everything so another Pi can take over.
+    const current = await readPrivateJson(configPath) as any;
+    await writePrivateJson(configPath, { ...current, enabled: false });
+    await waitForAsync(async () => (await inspectLock(stateDir)).state === "none" &&
+      !await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => true).catch(() => false));
+    const other = harness(cwd);
+    await writePrivateJson(configPath, { ...current, enabled: true });
+    await other.handlers.get("session_start")({ reason: "startup" }, other.ctx);
+    await waitForAsync(async () => starts === 3 && (await inspectLock(stateDir)).state === "running");
+    await other.handlers.get("session_shutdown")({ reason: "quit" }, other.ctx);
+    await waitForAsync(async () => (await inspectLock(stateDir)).state === "none");
+  } finally {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("App ID switch releases the old owner; off works even if disabling cannot be persisted, then on restarts", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "lark-appid-stop-"));
+  const env = { PATH: process.env.PATH, HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID, HERDR_BIN_PATH: process.env.HERDR_BIN_PATH };
+  let starts = 0;
+  t.mock.method(LarkTransport.prototype, "start", async () => { starts++; });
+  t.mock.method(LarkTransport.prototype, "stop", async () => {});
+  t.mock.method(LarkTransport.prototype, "send", async () => "m_1");
+  try {
+    await writeFile(join(cwd, "herdr"), '#!/bin/sh\necho "herdr 0.9.1"\n', { mode: 0o700 });
+    process.env.PATH = `${cwd}:${env.PATH}`;
+    process.env.HERDR_ENV = "1"; process.env.HERDR_PANE_ID = "w1:p0"; delete process.env.HERDR_BIN_PATH;
+    const stateDir = await prepareState(cwd, ".pi");
+    const configPath = join(stateDir, "config.json");
+    const alpha = { version: 2, brand: "feishu", domain: "feishu", appId: "cli_alpha", appSecret: "secret",
+      enabled: true, allowlist: ["ou_alpha"], pushTarget: null, commands: { ping: { argv: ["echo", "fixed"] } } };
+    const beta = { ...alpha, appId: "cli_beta", allowlist: [] };
+    await writePrivateJson(configPath, alpha);
+    const h = harness(cwd); h.ctx.ui.confirm = async () => true;
+    await h.commands.get("lark-bot").handler("on", h.ctx);
+    assert.equal(starts, 1, h.messages.join("\n"));
+    assert.equal((await inspectLock(stateDir)).state, "running");
+
+    // Switch App ID and invoke off immediately; persistence may fail, but off must still release.
+    await writePrivateJson(configPath, beta);
+    await h.commands.get("lark-bot").handler("off", h.ctx);
+    assert((await inspectLock(stateDir)).state === "none", "off releases the lock even when config App ID changed");
+    assert(!await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => true).catch(() => false));
+    assert(h.messages.some((message) => message.includes("stopped")), h.messages.join("\n"));
+
+    // After the App ID switch, a manual on starts cleanly with the new app and no inherited auth.
+    await h.commands.get("lark-bot").handler("on", h.ctx);
+    assert.equal(starts, 2, h.messages.join("\n"));
+    assert.equal((await inspectLock(stateDir)).state, "running");
+    const stored = await readPrivateJson(configPath) as any;
+    assert.equal(stored.appId, "cli_beta");
+    assert.equal(stored.enabled, true);
+    assert.deepEqual(stored.allowlist, []);
+    assert.deepEqual(stored.commands, { ping: { argv: ["echo", "fixed"] } });
+
+    // Another Pi cannot take over while this owner is alive, but can after shutdown.
+    const other = harness(cwd);
+    await other.handlers.get("session_start")({ reason: "startup" }, other.ctx);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(starts, 2);
+    await h.handlers.get("session_shutdown")({ reason: "quit" }, h.ctx);
+    await waitForAsync(async () => (await inspectLock(stateDir)).state === "none");
+    await other.handlers.get("session_start")({ reason: "startup" }, other.ctx);
+    await waitForAsync(async () => starts === 3 && (await inspectLock(stateDir)).state === "running");
+    await other.handlers.get("session_shutdown")({ reason: "quit" }, other.ctx);
+    await waitForAsync(async () => (await inspectLock(stateDir)).state === "none");
+  } finally {
+    for (const [key, value] of Object.entries(env)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

@@ -116,15 +116,28 @@ export default function larkBot(pi: ExtensionAPI): void {
     } finally { restoring = false; }
   }
   let lastAutomaticError: string | undefined;
+  let stopInFlight: Promise<void> | undefined;
   const setupAbort = new AbortController();
-  async function stop(): Promise<void> {
+  /** Unified idempotent shutdown: always clear refs, close IPC and release the lock. */
+  async function stop(instance?: BotController): Promise<void> {
+    if (instance && controller !== instance) return;
+    if (stopInFlight) return stopInFlight;
+    if (!controller && !closePush && !release) return;
     const old = controller; controller = undefined; started = undefined;
     const close = closePush; closePush = undefined;
-    try { await close?.(); }
-    finally {
-      try { await old?.stop(); }
-      finally { const unlock = release; release = undefined; await unlock?.(); }
-    }
+    const unlock = release; release = undefined;
+    const task = (async () => {
+      let firstError: unknown;
+      const closing = Promise.resolve().then(async () => {
+        try { await close?.(); } catch (error) { firstError ??= error; }
+      });
+      try { await old?.stop(); } catch (error) { firstError ??= error; }
+      try { await unlock?.(); } catch (error) { firstError ??= error; }
+      await closing;
+      if (firstError) throw firstError;
+    })();
+    stopInFlight = task;
+    try { await task; } finally { if (stopInFlight === task) stopInFlight = undefined; }
   }
   // Session replacement stops this listener; enabled projects can start again in the fresh runtime.
   async function confirmReplacement(ctx: { ui: { confirm(title: string, body: string): Promise<boolean> } } | undefined) {
@@ -190,8 +203,10 @@ export default function larkBot(pi: ExtensionAPI): void {
       if (operation || shuttingDown) { if (!automatic) ctx.ui.notify("另一个操作尚未完成，请稍后重试。", "warning"); return; }
       operation = true;
       try {
+        if (stopInFlight) await stopInFlight.catch(() => {});
         const cwd = await realpath(ctx.cwd);
         const stateDir = join(cwd, CONFIG_DIR_NAME, "lark-bot");
+        if (controller && !controller.status.active) await stop(controller).catch(() => {});
         if (!command) {
           const config = await migrateConfig(stateDir), status = controller?.status;
           const target = status?.pushTarget ?? (config ? await loadPushTarget(stateDir, config.appId) : undefined);
@@ -216,16 +231,25 @@ export default function larkBot(pi: ExtensionAPI): void {
         if (command === "off") {
           if (!controller && (await inspectLock(stateDir)).state === "running") throw new Error("另一个 Pi 持有项目锁，请在该会话执行 /lark-bot off。");
           // A non-owner cannot turn off somebody else's live controller.
-          if (controller) await setEnabledFor(stateDir, started!.appId, false);
-          else {
-            const unlock = await acquireLock(stateDir);
-            try {
-              const config = await migrateConfig(stateDir);
-              if (config) await setEnabledFor(stateDir, config.appId, false);
-            } finally { await unlock(); }
-          }
+          let persistError: unknown;
+          try {
+            if (controller) await setEnabledFor(stateDir, started!.appId, false);
+            else {
+              const unlock = await acquireLock(stateDir);
+              try {
+                const config = await migrateConfig(stateDir);
+                if (config) await setEnabledFor(stateDir, config.appId, false);
+              } finally { await unlock(); }
+            }
+          } catch (error) { persistError = error; }
           await stop(); peerStatus = undefined; ctx.ui.setStatus("lark-bot", undefined);
-          ctx.ui.notify("Lark bot stopped. Automatic listening disabled; session history preserved.", "info"); return;
+          if (persistError) {
+            const detail = persistError instanceof Error ? persistError.message : "unknown error";
+            ctx.ui.notify(`Lark bot stopped locally; saving the disabled state failed: ${detail}`, "warning");
+          } else {
+            ctx.ui.notify("Lark bot stopped. Automatic listening disabled; session history preserved.", "info");
+          }
+          return;
         }
         if (command === "allow" || command === "deny" || command === "push") {
           const config = await migrateConfig(stateDir);
@@ -319,6 +343,12 @@ export default function larkBot(pi: ExtensionAPI): void {
           }
           // A queued automatic start must not undo an off completed while it waited for the lock.
           if (automatic && !await enabledForApp(stateDir, config.appId)) { await stop(); return; }
+          if (!automatic) {
+            // Persist the intent before the handshake so a concurrent off/disable
+            // is visible to the startup reload instead of being overwritten afterwards.
+            await setEnabledFor(stateDir, config.appId, true);
+            config = { ...config, enabled: true };
+          }
           const [{ LarkTransport }, { HerdrWorkers }, { BotController }] = await Promise.all([
             import("./lark.ts"), import("./panes.ts"), import("./controller.ts"),
           ]);
@@ -343,8 +373,7 @@ export default function larkBot(pi: ExtensionAPI): void {
             onRequest: (key, request) => served
               ? served.handleWorkerRequest(key, request)
               : Promise.resolve({ ok: false, text: "Lark 控制端尚未就绪。" }) });
-          const runtimeConfig = config.version === 2 && !automatic ? { ...config, enabled: true } : config;
-          const instance = new BotController({ config: runtimeConfig, stateDir, transport, workers,
+          const instance = new BotController({ config, stateDir, transport, workers,
             defaultModel: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
             availableModels: ctx.modelRegistry.getAvailable().map((model) => ({ provider: model.provider, id: model.id })),
             authorizeUser: (userId, message, signal) => ctx.ui.confirm(
@@ -358,6 +387,18 @@ export default function larkBot(pi: ExtensionAPI): void {
               if (shuttingDown) return;
               ctx.ui.setStatus("lark-bot", controller?.status.active ? ctx.ui.theme.fg("accent", `🐤 ${brand}`) : undefined);
             },
+            onStopped: () => {
+              const stopped = controller;
+              if (!stopped) return;
+              void stop(stopped).then(() => {
+                if (shuttingDown) return;
+                peerStatus = undefined;
+                ctx.ui.setStatus("lark-bot", undefined);
+                ctx.ui.notify("Lark 监听已停止；本地锁与推送端点已释放，修复配置后可重新执行 /lark-bot on。", "warning");
+              }).catch((error) => {
+                if (!shuttingDown) ctx.ui.notify(`Lark 监听已停止，但清理本地资源失败：${error instanceof Error ? error.message : "unknown error"}`, "error");
+              });
+            },
           });
           transport.setCardActionHandler((messageId, chatId, operatorId, value) => instance.handleModelCardAction(messageId, chatId, operatorId, value));
           served = instance;
@@ -367,7 +408,6 @@ export default function larkBot(pi: ExtensionAPI): void {
           if (shuttingDown) { await stop(); return; }
           closePush = await servePush(stateDir, cwd, config.appId, release!.token, (text) => instance.push(text));
           started = { cwd, appId: config.appId };
-          if (!automatic) await setEnabledFor(stateDir, config.appId, true);
           lastAutomaticError = undefined;
           ctx.ui.notify("Lark bot enabled: only allowlisted users can use direct messages or group @mentions. Run /lark-bot off to disable.", "info");
         } catch (error) { await stop(); throw error; }
