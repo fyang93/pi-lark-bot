@@ -144,13 +144,13 @@ test("real event shape: admin instructions go to storage, only authorized conver
       return { async run(text, _emit, _signal, sender) { inputs.push([key, sender?.userId, text].join("|")); }, async close() {} };
     }, async close() {} },
   });
-  const skill = await readFile(new URL("../skills/lark-bot/SKILL.md", import.meta.url), "utf8");
-  const example = skill.match(/`(\{"status":.*?\})`/)?.[1];
+  const guide = await readFile(new URL("../SETUP.md", import.meta.url), "utf8");
+  const example = guide.match(/`(\{"status":.*?\})`/)?.[1];
   assert(example);
   const parsed = validateConfig({ ...cfg, commands: JSON.parse(example) });
   assert(parsed.version === 2);
   assert.deepEqual(parsed.commands.status.argv, ["git", "status", "--short"]);
-  const samples = [...skill.matchAll(/「([^」]+)」/g)].map(m => m[1]!);
+  const samples = [...guide.matchAll(/「([^」]+)」/g)].map(m => m[1]!);
   assert.equal(samples.length, 5);
   const [grant, revoke, personal, push, clear] = samples;
   let seq = 0;

@@ -17,15 +17,14 @@
   ],
   "files": [
     "src",
-    "skills",
+    "SETUP.md",
     "README.md",
     "LICENSE"
   ],
   "pi": {
     "extensions": [
       "./src/index.ts"
-    ],
-    "skills": ["./skills"]
+    ]
   },
   "scripts": {
     "test": "tsx --test --test-concurrency=1 --test-timeout=30000 test/*.test.ts",
