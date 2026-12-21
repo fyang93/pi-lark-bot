@@ -4,8 +4,8 @@ import { createConnection } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { BotCommandConfig, BotConfig, BotConfigV1, BotConfigV2, PushTarget } from "./types.ts";
-import type { Endpoint } from "./push-ipc.ts";
+import type { BotConfig, BotConfigV1, BotConfigV2, Endpoint, PushTarget } from "./types.ts";
+import { validateCommands } from "./commands.ts";
 
 export function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
@@ -48,29 +48,19 @@ export async function writePrivateJson(path: string, value: unknown): Promise<vo
   finally { await unlink(temp).catch(() => {}); }
 }
 
-const COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export function isUserOpenId(value: unknown): value is string {
+  return typeof value === "string" && /^ou_[A-Za-z0-9_-]{1,125}$/.test(value);
+}
 
-function validateCommands(value: unknown): Record<string, BotCommandConfig> {
-  if (value === undefined) return {};
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("机器人配置无效：commands 必须是以命令名为键的对象。");
-  const commands: Record<string, BotCommandConfig> = {};
-  for (const [name, raw] of Object.entries(value)) {
-    const spec = raw as { argv?: unknown } | null;
-    if (!COMMAND_NAME.test(name)) throw new Error("机器人配置无效：命令名称无效，只能包含字母、数字、下划线和连字符。");
-    if (!spec || typeof spec !== "object" || !Array.isArray(spec.argv) ||
-      spec.argv.length === 0 || spec.argv.length > 64 ||
-      spec.argv.some((arg) => typeof arg !== "string" || !arg || arg.length > 4096 || arg.includes("\0"))) {
-      throw new Error(`机器人配置无效：命令 ${name} 的 argv 必须是非空字符串数组。`);
-    }
-    commands[name] = { argv: [...spec.argv as string[]] };
-  }
-  return commands;
+function validateAdminId(value: unknown): string | undefined {
+  if (value === undefined || isUserOpenId(value)) return value;
+  throw new Error("机器人配置无效：adminId 必须是用户 open_id。");
 }
 
 export function validateConfig(value: unknown): BotConfig {
   const c = value as {
     version?: unknown; brand?: unknown; domain?: unknown; appId?: unknown; appSecret?: unknown;
-    enabled?: unknown; allowlist?: unknown; pushTarget?: unknown; commands?: unknown;
+    enabled?: unknown; adminId?: unknown; groups?: unknown; allowlist?: unknown; pushTarget?: unknown; commands?: unknown;
   } | null;
   if (!c || typeof c !== "object" || Array.isArray(c) ||
     !["feishu", "lark"].includes(c.brand as string ?? "") ||
@@ -83,6 +73,11 @@ export function validateConfig(value: unknown): BotConfig {
   if (c.version === 1) return { version: 1, brand, ...domain, appId: c.appId, appSecret: c.appSecret };
   if (c.version !== 2) throw new Error("机器人配置无效：请检查品牌、以 cli_ 开头的 App ID 和 App Secret。");
   if (typeof c.enabled !== "boolean") throw new Error("机器人配置无效：enabled 必须为布尔值。");
+  const adminId = validateAdminId(c.adminId);
+  if (c.groups !== undefined && (!Array.isArray(c.groups) ||
+    c.groups.some((id) => typeof id !== "string" || !/^oc_[A-Za-z0-9_-]{1,125}$/.test(id)))) {
+    throw new Error("机器人配置无效：groups 必须是群聊 ID 数组。");
+  }
   if (!Array.isArray(c.allowlist) || c.allowlist.some((user) => typeof user !== "string" || !user || user.length > 256)) {
     throw new Error("机器人配置无效：allowlist 必须是用户 ID 字符串数组。");
   }
@@ -93,7 +88,9 @@ export function validateConfig(value: unknown): BotConfig {
   } else if (c.pushTarget === undefined) throw new Error("机器人配置无效：pushTarget 必须为对象或 null。");
   return {
     version: 2, brand, ...domain, appId: c.appId, appSecret: c.appSecret,
-    enabled: c.enabled, allowlist: [...new Set(c.allowlist as string[])].sort(), pushTarget,
+    ...(adminId ? { adminId } : {}),
+    ...(c.groups ? { groups: [...new Set(c.groups as string[])].sort() } : {}),
+    enabled: c.enabled, allowlist: [...new Set(c.allowlist as string[])].filter((id) => id !== adminId).sort(), pushTarget,
     commands: validateCommands(c.commands),
   };
 }
@@ -139,7 +136,7 @@ export async function readConfigSnapshot(stateDir: string): Promise<{ config: Bo
   throw new Error("配置文件持续变化，无法读取一致快照。");
 }
 
-/** Allowlisted senders are user open_ids only; group chats are never authorized as a unit. */
+/** Legacy allowlists contain individual grants only, separate from v2 group grants. */
 export function validateAllowlist(value: unknown): { appId: string; users: string[] } {
   const stored = value as { appId?: unknown; users?: unknown } | null;
   if (!stored || typeof stored.appId !== "string" || !Array.isArray(stored.users) ||
@@ -341,16 +338,20 @@ async function updateConfigLocked(stateDir: string, current: BotConfigV2, next: 
   return valid;
 }
 
-export async function saveCredentials(stateDir: string, credentials: Pick<BotConfigV1, "brand" | "domain" | "appId" | "appSecret">): Promise<BotConfigV2> {
+export async function saveCredentials(stateDir: string, credentials: Pick<BotConfigV2, "brand" | "domain" | "appId" | "appSecret" | "adminId">): Promise<BotConfigV2> {
+  const adminId = validateAdminId(credentials.adminId);
   const valid = validateConfig({ version: 1, brand: credentials.brand, appId: credentials.appId, appSecret: credentials.appSecret,
     ...(credentials.domain ? { domain: credentials.domain } : {}) }) as BotConfigV1;
   return withConfigLock(stateDir, async () => {
     const existing = await migrateLocked(stateDir);
-    const sameApp = existing?.appId === valid.appId;
-    const next = validateConfig({ version: 2, brand: valid.brand, ...(valid.domain ?? (sameApp ? existing?.domain : undefined) ? { domain: valid.domain ?? existing?.domain } : {}),
-      appId: valid.appId, appSecret: valid.appSecret,
-      enabled: sameApp ? existing!.enabled : false, allowlist: sameApp ? existing!.allowlist : [],
-      pushTarget: sameApp ? existing!.pushTarget : null, commands: existing?.commands ?? {} }) as BotConfigV2;
+    const sameApp = existing?.appId === valid.appId ? existing : undefined;
+    // Choose the first verified scanner under the same lock as the credential write.
+    const next = validateConfig({
+      ...valid, version: 2, domain: valid.domain ?? sameApp?.domain,
+      adminId: sameApp?.adminId ?? adminId, groups: sameApp?.groups,
+      enabled: sameApp?.enabled ?? false, allowlist: sameApp?.allowlist ?? [],
+      pushTarget: sameApp?.pushTarget ?? null, commands: existing?.commands ?? {},
+    }) as BotConfigV2;
     await ensureIgnore(dirname(stateDir));
     await writePrivateJson(join(stateDir, "config.json"), next);
     for (const file of LEGACY_FILES) await rm(join(stateDir, file), { force: true }).catch(() => {});
@@ -369,8 +370,10 @@ export async function changeAllowlist(stateDir: string, appId: string, mutate: (
   return withConfigLock(stateDir, async () => {
     const current = await migrateLocked(stateDir);
     if (current) {
+      if (current.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
       const users = new Set(current.allowlist), before = JSON.stringify([...users].sort());
       mutate(users);
+      if (current.adminId) users.delete(current.adminId);
       const after = [...users].sort(), changed = JSON.stringify(after) !== before;
       if (changed) await updateConfigLocked(stateDir, current, { ...current, allowlist: after });
       return { users: after, changed };
@@ -429,7 +432,9 @@ export async function setEnabledFor(stateDir: string, appId: string, enabled: bo
 }
 
 type Lock = { pid: number; token: string };
-async function probe(stateDir: string, lock: Lock): Promise<"live" | "dead" | "unknown"> {
+type Peer = Pick<Endpoint, "cwd" | "appId">;
+
+async function probe(stateDir: string, lock: Lock): Promise<Peer | "dead" | "unknown"> {
   let endpoint: Endpoint;
   try { endpoint = await readPrivateJson(join(stateDir, "push-endpoint.json"), false) as Endpoint; }
   catch (error) { return isMissing(error) ? "dead" : "unknown"; }
@@ -445,7 +450,7 @@ async function probe(stateDir: string, lock: Lock): Promise<"live" | "dead" | "u
   } catch (error) { if (isMissing(error)) return "dead"; return "unknown"; }
   return new Promise((resolve) => {
     const socket = createConnection(endpoint.socket); let data = "", done = false;
-    const finish = (state: "live" | "dead" | "unknown") => {
+    const finish = (state: Peer | "dead" | "unknown") => {
       if (done) return; done = true; clearTimeout(timer); socket.destroy(); resolve(state);
     };
     const timer = setTimeout(() => finish("unknown"), 1000);
@@ -460,18 +465,19 @@ async function probe(stateDir: string, lock: Lock): Promise<"live" | "dead" | "u
       try {
         const response = JSON.parse(data.slice(0, end));
         finish(response.ok === true && response.type === "status" && response.ownerToken === lock.token &&
-          response.cwd === endpoint.cwd && response.appId === endpoint.appId && response.socket === endpoint.socket ? "live" : "unknown");
+          response.cwd === endpoint.cwd && response.appId === endpoint.appId && response.socket === endpoint.socket
+          ? { cwd: endpoint.cwd, appId: endpoint.appId } : "unknown");
       } catch { finish("unknown"); }
     });
   });
 }
 
-export async function inspectLock(stateDir: string): Promise<{ state: "none" | "running" | "stale" | "invalid"; pid?: number }> {
+export async function inspectLock(stateDir: string): Promise<{ state: "none" | "running" | "stale" | "invalid"; pid?: number; peer?: Peer }> {
   try {
     const record = await readPrivateJson(join(stateDir, "controller.lock"), false) as Lock;
     if (!record || !Number.isSafeInteger(record.pid) || record.pid <= 0 || typeof record.token !== "string") return { state: "invalid" };
     const peer = await probe(stateDir, record);
-    if (peer === "live") return { state: "running", pid: record.pid };
+    if (typeof peer === "object") return { state: "running", pid: record.pid, peer };
     if (peer === "unknown") return { state: "invalid", pid: record.pid }; // unresponsive owners fail closed
     try { process.kill(record.pid, 0); return { state: "running", pid: record.pid }; }
     catch (error) { return { state: (error as NodeJS.ErrnoException).code === "ESRCH" ? "stale" : "running", pid: record.pid }; }

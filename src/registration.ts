@@ -7,6 +7,7 @@
 
 import { gzipSync } from "node:zlib";
 import { setTimeout as delay } from "node:timers/promises";
+import { isUserOpenId } from "./storage.ts";
 
 export type RegistrationBrand = "feishu" | "lark";
 
@@ -21,6 +22,7 @@ export interface RegisterBotOptions {
 export interface RegisteredBot {
   appId: string;
   appSecret: string;
+  adminId?: string;
   brand: RegistrationBrand;
   domain?: RegistrationBrand;
 }
@@ -101,6 +103,8 @@ export async function missingBotPermissions(config: RegisteredBot, signal: Abort
       !Number.isInteger(scope.grant_status) || !["tenant", "user"].includes(scope.scope_type))) return undefined;
     const granted = new Set(scopes.filter((scope) => scope.scope_type === "tenant" && scope.grant_status === 1)
       .map((scope) => scope.scope_name));
+    // Feishu accepts either scope for im.images.create and im.files.create.
+    if (granted.has("im:resource")) granted.add("im:resource:upload");
     return addons.scopes.tenant.filter((scope) => !granted.has(scope));
   } catch { return undefined; } // Never expose token responses, credentials or SDK errors.
 }
@@ -119,10 +123,18 @@ function safeError(code: string): Error {
   }
 }
 
-function encodeAddons(): string {
+export function permissionLauncher(config: Pick<RegisteredBot, "brand" | "appId">, missing: string[]): string {
+  const params = new URLSearchParams({
+    clientID: config.appId,
+    addons: encodeAddons({ scopes: { tenant: missing, user: [] } }),
+  });
+  return `https://${OPEN_DOMAINS[config.brand]}/page/launcher?${params}`;
+}
+
+function encodeAddons(manifest: object = addons): string {
   // Node 22 provides CompressionStream, but zlib is synchronous and available
   // in every supported runtime. This is the encoding used by the official SDK.
-  return gzipSync(JSON.stringify(addons)).toString("base64url");
+  return gzipSync(JSON.stringify(manifest)).toString("base64url");
 }
 
 async function request(baseUrl: string, values: Record<string, string>, signal: AbortSignal, deadlineSignal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -228,7 +240,11 @@ export async function registerBot(options: RegisterBotOptions): Promise<Register
     }
     const appId = stringField(result.client_id);
     const appSecret = stringField(result.client_secret);
-    if (appId && appSecret) return { appId, appSecret, brand: info?.tenant_brand === "lark" ? "lark" : brand };
+    if (appId && appSecret && result.error === undefined) {
+      const adminId = info?.open_id;
+      return { appId, appSecret, brand: info?.tenant_brand === "lark" ? "lark" : brand,
+        ...(isUserOpenId(adminId) ? { adminId } : {}) };
+    }
     const errorCode = typeof result.error === "string" ? result.error : undefined;
     if (errorCode === "slow_down") pollInterval = Math.min(pollInterval + 5000, 60_000);
     else if (errorCode && errorCode !== "authorization_pending") throw safeError(errorCode);

@@ -13,7 +13,10 @@ test("real pi loads packaged extension without activating it", { timeout: 30_000
   const cli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
   const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: join(root, "agent") };
   delete env.PI_LARK_BOT_WORKER;
-  const child = spawn(process.execPath, [cli, "--mode", "rpc", "--no-session", "--no-extensions", "-e", resolve("src/index.ts")],
+  delete env.HERDR_ENV;
+  delete env.HERDR_PANE_ID;
+  delete env.HERDR_BIN_PATH;
+  const child = spawn(process.execPath, [cli, "--mode", "rpc", "--no-session", "--no-extensions", "-e", resolve(".")],
     { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   const exited = new Promise<void>((done) => { child.once("exit", () => done()); child.once("error", () => done()); });
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -40,6 +43,7 @@ test("real pi loads packaged extension without activating it", { timeout: 30_000
     });
     assert.equal(commands.success, true);
     assert(commands.data.commands.some((command: any) => command.name === "lark-bot"));
+    assert(commands.data.commands.some((command: any) => command.name === "skill:lark-bot"));
     assert.deepEqual(await readdir(cwd), []);
   } finally {
     clearTimeout(timer);

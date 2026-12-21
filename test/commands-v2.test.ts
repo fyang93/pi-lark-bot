@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { BotController } from "../src/controller.ts";
-import { loadConfig, writePrivateJson } from "../src/storage.ts";
+import { loadConfig, validateConfig, writePrivateJson } from "../src/storage.ts";
 import type { BotTransport, BotConfigV2, IncomingMessage, ModelSpec, WorkerFactory } from "../src/types.ts";
 
 const FIXTURE = resolve("test/fixtures/test-command.mjs");
@@ -45,7 +45,7 @@ function makeConfig(overrides: Partial<BotConfigV2> = {}): BotConfigV2 {
   const appId = overrides.appId ?? "cli_test";
   return {
     version: 2, brand: "feishu", domain: "feishu", appId, appSecret: SECRET,
-    enabled: true, allowlist: ["ou_alice"],
+    enabled: true, adminId: "ou_admin", allowlist: ["ou_alice"],
     pushTarget: null, commands: {},
     ...overrides,
   };
@@ -72,6 +72,35 @@ async function invocations(log: string): Promise<Array<Record<string, any>>> {
 const msg = (id: string, text: string, extra: Partial<IncomingMessage> = {}): IncomingMessage =>
   ({ id, userId: "ou_alice", chatId: "chat_alice", text, ...extra });
 
+test("built-in names cannot be shadowed by configured commands", () => {
+  for (const name of ["new", "STOP", "Model"]) {
+    assert.throws(() => validateConfig(makeConfig({ commands: { [name]: { argv: ["git", "status"] } } })), /内置/);
+  }
+});
+
+test("only a standalone /new resets history", async () => {
+  const config = makeConfig();
+  const { root, stateDir } = await projectWith(config);
+  const transport = new FakeTransport(), workers = new FakeWorkers();
+  const bot = new BotController({ config, stateDir, transport, workers });
+  try {
+    await bot.start();
+    await bot.receive(msg("args", "/new 帮我解释一下"));
+    await bot.receive(msg("lines", "/NEW\nhello\nworld"));
+    await bot.receive(msg("quote", "/new", { parentMessageId: "previous" }));
+    await bot.receive(msg("post", "/new [文件: a]", { commandText: "/new", resourceReferences: [
+      { type: "file", key: "f", name: "a", apiType: "file" },
+    ] }));
+    await bot.drain();
+    assert.deepEqual(workers.resets, []);
+    assert.deepEqual(workers.calls, []);
+    assert.equal(transport.sends.filter(s => s.text.includes("用法：/new")).length, 4);
+    await bot.receive(msg("only", " /NEW "));
+    await bot.drain();
+    assert.deepEqual(workers.resets, ["ou_alice"]);
+  } finally { await bot.stop(); await rm(root, { recursive: true, force: true }); }
+});
+
 test("configured commands require authorization, run fixed argv exactly and reply to the source message", async () => {
   const { root, project, stateDir, log } = await projectWith(makeConfig());
   const config = await loadConfig(stateDir) as BotConfigV2;
@@ -79,14 +108,14 @@ test("configured commands require authorization, run fixed argv exactly and repl
   await writePrivateJson(join(stateDir, "config.json"), config);
   const transport = new FakeTransport(), workers = new FakeWorkers();
   const bot = new BotController({ config: await loadConfig(stateDir) as BotConfigV2, stateDir, transport, workers,
-    authorizeUser: async () => false, projectDir: project });
+    projectDir: project });
   try {
     await bot.start();
     await bot.receive(msg("unauth", "/ping", { userId: "ou_bob", chatId: "chat_bob" }));
     await bot.drain();
     assert.deepEqual(await invocations(log), []);
     assert.deepEqual(workers.calls, []);
-    assert(transport.sends.at(-1)?.text.includes("拒绝"));
+    assert.equal(transport.sends.length, 0);
 
     await bot.receive(msg("auth", "/ping"));
     await bot.drain();
@@ -144,10 +173,10 @@ test("built-ins and ordinary messages keep their behavior; configured commands s
   const transportA = new FakeTransport(), workersA = new FakeWorkers();
   const transportB = new FakeTransport(), workersB = new FakeWorkers();
   const botA = new BotController({ config: await loadConfig(a.stateDir) as BotConfigV2, stateDir: a.stateDir, transport: transportA, workers: workersA,
-    authorizeUser: async () => false, projectDir: a.project,
+    projectDir: a.project,
     defaultModel: { provider: "openai", id: "default" }, availableModels: [{ provider: "openai", id: "default" }, { provider: "openai", id: "fast" }] });
   const botB = new BotController({ config: await loadConfig(b.stateDir) as BotConfigV2, stateDir: b.stateDir, transport: transportB, workers: workersB,
-    authorizeUser: async () => false, projectDir: b.project });
+    projectDir: b.project });
   try {
     await botA.start(); await botB.start();
     await botA.receive(msg("new", "/new"));

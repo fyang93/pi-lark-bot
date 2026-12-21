@@ -4,10 +4,11 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspectLock, isMissing, readPrivateJson, writePrivateJson } from "./storage.ts";
-import type { WorkerResponse } from "./types.ts";
+import { MAX_PUSH_BYTES, type Endpoint, type WorkerResponse } from "./types.ts";
 
-const MAX_TEXT = 64_000;
-export type Endpoint = { cwd: string; appId: string; token: string; socket: string; ownerToken: string };
+// A byte such as NUL may need six bytes in JSON. Bound the frame separately
+// from the decoded text and leave space for the path and envelope.
+const MAX_FRAME_BYTES = 6 * MAX_PUSH_BYTES + 32 * 1024;
 const failure = (text: string): WorkerResponse => ({ ok: false, text });
 
 /** One outbound-only endpoint, owned by the process holding controller.lock. */
@@ -24,7 +25,7 @@ export async function servePush(stateDir: string, cwd: string, appId: string, ow
     socket.on("data", (chunk: string) => {
       if (handled) return;
       input += chunk;
-      if (Buffer.byteLength(input) > MAX_TEXT + 1024) { socket.destroy(); return; }
+      if (Buffer.byteLength(input) > MAX_FRAME_BYTES) { socket.destroy(); return; }
       const end = input.indexOf("\n");
       if (end < 0) return;
       handled = true;
@@ -35,7 +36,7 @@ export async function servePush(stateDir: string, cwd: string, appId: string, ow
         const authorized = request.token === endpoint.token && request.cwd === cwd && request.appId === appId;
         const response = authorized && (request as { type?: unknown }).type === "ping"
           ? { ok: true, type: "status", cwd, appId, socket: endpoint.socket, ownerToken }
-          : authorized && typeof request.text === "string" && Buffer.byteLength(request.text) <= MAX_TEXT
+          : authorized && typeof request.text === "string" && Buffer.byteLength(request.text) <= MAX_PUSH_BYTES
             ? await push(request.text).catch(() => failure("Lark 推送失败，请检查连接与权限。"))
             : failure("推送请求未获授权。");
         socket.end(JSON.stringify(response) + "\n");
@@ -67,7 +68,7 @@ export async function servePush(stateDir: string, cwd: string, appId: string, ow
 }
 
 export async function pushViaOwner(stateDir: string, cwd: string, appId: string, text: string): Promise<WorkerResponse> {
-  if (Buffer.byteLength(text) > MAX_TEXT) return failure("推送内容过长，请缩短后重试。");
+  if (Buffer.byteLength(text) > MAX_PUSH_BYTES) return failure("推送内容过长，请缩短后重试。");
   if ((await inspectLock(stateDir)).state !== "running") return failure("此项目的 Lark 机器人当前未在监听。");
   let endpoint: Endpoint;
   try { endpoint = await readPrivateJson(join(stateDir, "push-endpoint.json")) as Endpoint; }

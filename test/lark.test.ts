@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import * as ActualLark from "@larksuiteoapi/node-sdk";
 import { LarkTransport, type LarkSdk } from "../src/lark.ts";
-import type { BotConfigV1 } from "../src/types.ts";
+import { BotController } from "../src/controller.ts";
+import { readConfigSnapshot, validateConfig, writePrivateJson } from "../src/storage.ts";
+import type { BotConfigV1, BotConfigV2, IncomingMessage } from "../src/types.ts";
 
 const config: BotConfigV1 = { version: 1, brand: "lark", appId: "cli_123", appSecret: "secret" };
 
@@ -94,7 +96,7 @@ test("waits for readiness, filters messages, handles reconnect, and force-closes
   await fake.emit({ ...textEvent, message: { ...textEvent.message, content: "not json" } });
   await fake.emit({ ...textEvent, message: { ...textEvent.message, chat_type: "group" } });
   assert.deepEqual(received, [
-    { id: "om_1", userId: "ou_1", chatId: "oc_1", text: "hello" },
+    { id: "om_1", userId: "ou_1", chatId: "oc_1", text: "hello", managementText: "hello" },
     // Unreadable content in a direct chat is still addressed to the bot.
     { id: "om_1", userId: "ou_1", chatId: "oc_1", text: "(unparsable)", unsupported: "content" },
   ], "only a group message with no bot mention is dropped outright");
@@ -113,26 +115,218 @@ test("groups require a real bot mention; an addressed but empty prompt is answer
       content: JSON.stringify({ text: "@_user_1 hello" }), mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" } }] } };
     await fake.emit(event);
     await fake.emit({ ...event, message: { ...event.message, mentions: [] } });
+    await fake.emit({ ...event, message: { ...event.message, content: JSON.stringify({ text: "@_all 授权本群" }),
+      mentions: [{ key: "@_all", id: { open_id: "all" } }] } });
     await fake.emit({ ...event, message: { ...event.message, mentions: [{ key: "@_user_1", id: { open_id: "ou_other" } }] } });
     await fake.emit({ ...event, message: { ...event.message, content: JSON.stringify({ text: "@_user_1" }) } });
     assert.deepEqual(received, [
-      { id: "om_1", userId: "ou_1", chatId: "oc_1", text: "hello", chatType: "group", mentionedBot: true },
+      { id: "om_1", userId: "ou_1", chatId: "oc_1", text: "hello", managementText: "hello", chatType: "group", mentionedBot: true },
       // A bare mention reaches the controller so it can say what is missing.
       { id: "om_1", userId: "ou_1", chatId: "oc_1", text: "(empty)", unsupported: "empty_text", chatType: "group", mentionedBot: true },
     ]);
   } finally { await transport.stop(); }
 });
 
-test("accepts a standalone file and passes it as an attachment request", async () => {
-  const fake = fakeSdk(); const transport = new LarkTransport(config, undefined, fake.sdk);
-  const received: any[] = [];
-  const starting = transport.start(async (message) => { received.push(message); });
+const bot = { key: "@_user_1", id: { open_id: "ou_bot" }, mentioned_type: "bot" };
+const alice = { key: "@_user_10", id: { open_id: "ou_alice" }, mentioned_type: "user" };
+const bob = { key: "@_user_2", id: { open_id: "ou_bob" } };
+
+test("real event shape: admin instructions go to storage, only authorized conversation reaches Pi", async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), "lark-admin-"));
+  const cfg: BotConfigV2 = { ...config, version: 2, enabled: true, adminId: "ou_owner",
+    allowlist: [], pushTarget: null, commands: {} };
+  await writePrivateJson(join(stateDir, "config.json"), cfg);
+  const fake = fakeSdk();
+  const inputs: string[] = [], errors: unknown[] = [];
+  const controller = new BotController({ config: cfg, stateDir,
+    transport: new LarkTransport(cfg, undefined, fake.sdk), onError: e => errors.push(e),
+    workers: { async open(key) {
+      return { async run(text, _emit, _signal, sender) { inputs.push([key, sender?.userId, text].join("|")); }, async close() {} };
+    }, async close() {} },
+  });
+  const skill = await readFile(new URL("../skills/lark-bot/SKILL.md", import.meta.url), "utf8");
+  const example = skill.match(/`(\{"status":.*?\})`/)?.[1];
+  assert(example);
+  const parsed = validateConfig({ ...cfg, commands: JSON.parse(example) });
+  assert(parsed.version === 2);
+  assert.deepEqual(parsed.commands.status.argv, ["git", "status", "--short"]);
+  const samples = [...skill.matchAll(/「([^」]+)」/g)].map(m => m[1]!);
+  assert.equal(samples.length, 5);
+  const [grant, revoke, personal, push, clear] = samples;
+  let seq = 0;
+  async function send(user: string, text: string, group = true) {
+    await fake.emit({ sender: { sender_type: "user", sender_id: { open_id: user } },
+      message: { message_id: "om_" + ++seq, chat_id: group ? "oc_team" : "oc_private",
+        chat_type: group ? "group" : "p2p", message_type: "text",
+        mentions: group ? (text.includes("@张三") ? [bot, alice] : [bot]) : [],
+        content: JSON.stringify({ text: (group ? bot.key + " " : "") + text.replace("@张三", alice.key) }) } });
+    await controller.drain();
+  }
+  const current = async () => (await readConfigSnapshot(stateDir))!.config;
+  try {
+    const starting = controller.start(); await fake.ready(); await starting;
+    await send("ou_alice", grant);
+    await send("ou_owner", grant);
+    await send("ou_alice", "work");
+    await send("ou_alice", "private", false);
+    await send("ou_alice", push);
+    assert.equal((await current()).pushTarget, null);
+    await send("ou_owner", push);
+    assert.equal((await current()).pushTarget?.chatId, "oc_team");
+    await send("ou_owner", clear);
+    await send("ou_owner", revoke);
+    await send("ou_alice", "after revoke");
+    await send("ou_owner", personal);
+    await send("ou_alice", "hello", false);
+    assert.deepEqual(inputs, ["group:oc_team|ou_alice|work", "ou_alice|ou_alice|hello"]);
+    assert.deepEqual((await current()).groups, []);
+    assert.deepEqual((await current()).allowlist, ["ou_alice"]);
+    assert.equal((await current()).pushTarget, null);
+    assert.deepEqual(errors, []);
+  } finally {
+    await controller.stop();
+    await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("management mentions follow the original text in groups and DMs, independent of SDK order", async () => {
+  const fake = fakeSdk(), transport = new LarkTransport(config, undefined, fake.sdk);
+  const received: IncomingMessage[] = [];
+  const starting = transport.start(async message => { received.push(message); });
   await fake.ready(); await starting;
   try {
-    await fake.emit({ ...textEvent, message: { ...textEvent.message, message_type: "file",
-      content: JSON.stringify({ file_key: "file-key", file_name: "form.xlsx" }) } });
-    assert.equal(received[0].text, "");
+    await fake.emit({ ...textEvent, message: { ...textEvent.message, chat_type: "group", mentions: [alice, bot],
+      content: JSON.stringify({ text: "@_user_1 授权 @_user_10" }) } });
+    await fake.emit({ ...textEvent, message: { ...textEvent.message, mentions: [bob],
+      content: JSON.stringify({ text: "授权 @_user_2" }) } });
+    await fake.emit({ ...textEvent, message: { ...textEvent.message, mentions: [bob, alice],
+      content: JSON.stringify({ text: "撤销 @_user_10 和 @_user_2" }) } });
+    await fake.emit({ ...textEvent, message: { ...textEvent.message, mentions: [bob, bot],
+      content: JSON.stringify({ text: "allow @_user_2 @_user_1" }) } });
+    await fake.emit({ ...textEvent, message: { ...textEvent.message, chat_type: "group", mentions: [bot],
+      content: JSON.stringify({ text: "@_user_1 授权本群" }) } });
+    assert.equal(received[0].text, "授权 @_user_10");
+    assert.deepEqual(received.map(m => [m.managementText, m.mentionedUsers]), [
+      ["授权 @user", ["ou_alice"]], ["授权 @user", ["ou_bob"]], ["撤销 @user 和 @user", ["ou_alice", "ou_bob"]],
+      ["allow @user", ["ou_bob"]], ["授权本群", undefined],
+    ]);
+  } finally { await transport.stop(); }
+});
+
+test("forged, duplicated, missing, non-human and ambiguous mentions cannot supply management input", async () => {
+  const fake = fakeSdk(), transport = new LarkTransport(config, undefined, fake.sdk);
+  const received: IncomingMessage[] = [];
+  const starting = transport.start(async message => { received.push(message); });
+  await fake.ready(); await starting;
+  try {
+    const cases: [string, unknown][] = [
+      ["授权 @user", []], ["授权 @_user_2", []], ["授权 @user", [bob]],
+      ["授权 @_user_2 @user", [bob]], ["授权 @_user_2 @_user_3", [bob]],
+      ["授权 @_user_2 @_user_2", [bob]], ["授权 @_user_2", [bob, alice]],
+      ["授权 @_user_2", [bob, { ...alice, key: bob.key }]],
+      ["授权 @_user_2 @_user_10", [bob, { ...alice, id: bob.id }]],
+      ["授权 @_user_2", [{ ...bob, mentioned_type: "bot" }]],
+      ["授权 @_user_2", [{ ...bob, id: { open_id: "all" } }]],
+      ["授权 @_user_2", [{ ...bob, id: { user_id: "ou_bob" } }]],
+      ["授权 @_user_2", [{ ...bob, id: { open_id: "oc_room" } }]],
+      ["授权 @_user_2", [null]], ["授权 @user", [{ ...bob, key: "@user" }]],
+      ["授权 @_user_20", [bob]], ["授权 @_user_2suffix", [bob]],
+      ["授权 @_user_2 @_user_1 @_user_1", [bob, bot]],
+    ];
+    for (const [text, mentions] of cases) {
+      await fake.emit({ ...textEvent, message: { ...textEvent.message, mentions, content: JSON.stringify({ text }) } });
+    }
+    assert.equal(received.length, cases.length);
+    for (const message of received) {
+      assert.equal(message.managementText, undefined, message.text);
+      assert.equal(message.mentionedUsers, undefined, message.text);
+    }
+  } finally { await transport.stop(); }
+});
+
+test("posts, reply threads and mixed content never supply management input", async () => {
+  const fake = fakeSdk(), transport = new LarkTransport(config, undefined, fake.sdk);
+  const received: IncomingMessage[] = [];
+  const starting = transport.start(async message => { received.push(message); });
+  await fake.ready(); await starting;
+  try {
+    const text = "授权 @_user_2";
+    for (const fields of [
+      { parent_id: "om_parent" }, { root_id: "om_root" }, { thread_id: "omt_thread" },
+      { content: JSON.stringify({ text, files: [{ file_key: "file-key" }] }) },
+      { message_type: "post", content: JSON.stringify({ content: [[{ tag: "text", text }]] }) },
+    ]) {
+      await fake.emit({ ...textEvent, message: { ...textEvent.message, mentions: [bob], content: JSON.stringify({ text }), ...fields } });
+    }
+    assert.equal(received.length, 5);
+    for (const message of received) {
+      assert.equal(message.text, text);
+      assert.equal(message.managementText, undefined);
+      assert.equal(message.mentionedUsers, undefined);
+    }
+  } finally { await transport.stop(); }
+});
+
+test("standalone files and images stream from their own message only during authorized preparation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lark-direct-"));
+  const fake = fakeSdk(), transport = new LarkTransport(config, undefined, fake.sdk, root);
+  fake.messageResource.get = async (payload: any) => {
+    fake.calls.resource.push(payload);
+    return { headers: {}, getReadableStream: () => Readable.from([Buffer.from("chunk"), Buffer.from("two")]) };
+  };
+  const received: IncomingMessage[] = [];
+  const starting = transport.start(async message => { received.push(message); });
+  await fake.ready(); await starting;
+  try {
+    const file = { ...textEvent.message, message_type: "file",
+      content: JSON.stringify({ file_key: "file-key", file_name: "form.xlsx" }) };
+    const image = { ...textEvent.message, message_id: "om_photo", chat_type: "group", message_type: "image",
+      content: JSON.stringify({ image_key: "image-key" }) };
+    await fake.emit({ ...textEvent, message: file });
+    await fake.emit({ ...textEvent, message: { ...image, mentions: [alice] } });
+    await fake.emit({ ...textEvent, message: { ...image, mentions: [bot] } });
+    assert.equal(received.length, 2);
     assert.deepEqual(received[0].resourceReferences, [{ key: "file-key", name: "form.xlsx", type: "file", apiType: "file" }]);
+    assert.deepEqual(received[1].resourceReferences, [{ key: "image-key", name: "image.bin", type: "image", apiType: "image" }]);
+    assert.equal(fake.calls.resource.length, 0);
+    for (const message of received) {
+      assert.equal(message.text, "");
+      assert.equal(message.managementText, undefined);
+      assert.equal(message.unsupported, undefined);
+      const prepared = await transport.prepareMessage(message);
+      const attachment = prepared.attachments?.[0];
+      assert(attachment?.status === "ready");
+      assert.equal(attachment.sourceMessageId, message.id);
+      assert.equal(attachment.type, message.resourceReferences![0].type);
+      assert.equal(await readFile(attachment.path, "utf8"), "chunktwo");
+    }
+    assert.deepEqual(fake.calls.resource, [
+      { path: { message_id: "om_1", file_key: "file-key" }, params: { type: "file" } },
+      { path: { message_id: "om_photo", file_key: "image-key" }, params: { type: "image" } },
+    ]);
+  } finally { await transport.stop(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("unusable standalone resources and unsupported message types stay non-executable", async () => {
+  const fake = fakeSdk(), transport = new LarkTransport(config, undefined, fake.sdk);
+  const received: IncomingMessage[] = [];
+  const starting = transport.start(async message => { received.push(message); });
+  await fake.ready(); await starting;
+  try {
+    for (const [message_type, content] of [
+      ["file", '{"file_name":"/new","text":"/new"}'], ["image", '{"image_key":" "}'],
+      ["file", "malformed"], ["merge_forward", '{"text":"授权本群"}'], ["audio", '{"file_key":"audio"}'],
+    ]) {
+      await fake.emit({ ...textEvent, message: { ...textEvent.message, message_type, content } });
+    }
+    assert.equal(received.length, 5);
+    for (const message of received) {
+      assert.ok(message.unsupported);
+      assert.equal(message.resourceReferences, undefined);
+      assert.equal(message.managementText, undefined);
+      assert.equal(message.commandText, undefined);
+    }
+    assert.equal(fake.calls.resource.length, 0);
   } finally { await transport.stop(); }
 });
 

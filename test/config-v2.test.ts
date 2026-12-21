@@ -189,11 +189,49 @@ test("migration ignores foreign App ID sidecars and relinking resets auth while 
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+test("QR binding is first-writer-only per app and does not grant the admin twice", async () => {
+  const root = await mkdtemp(join(tmpdir(), "lark-v2-bind-"));
+  try {
+    const stateDir = await prepareState(root, ".pi");
+    const credentials = { brand: "feishu" as const, appId: "cli_alpha", appSecret: SECRET };
+    const unbound = await saveCredentials(stateDir, credentials);
+    assert.equal(unbound.adminId, undefined);
+    await updateConfig(stateDir, (draft) => {
+      draft.groups = ["oc_team"];
+      draft.allowlist = ["ou_first", "ou_member"];
+    });
+    const [first, second] = await Promise.all([
+      saveCredentials(stateDir, { ...credentials, adminId: "ou_first" }),
+      saveCredentials(stateDir, { ...credentials, adminId: "ou_second" }),
+    ]);
+    assert.equal(first.adminId, "ou_first");
+    assert.deepEqual(second, first);
+    await assert.rejects(saveCredentials(stateDir, { ...credentials, adminId: "oc_team" }), /adminId/);
+    const rotated = await saveCredentials(stateDir, { ...credentials, appSecret: BETA_SECRET });
+    assert.deepEqual(rotated, { ...unbound, appSecret: BETA_SECRET, adminId: "ou_first", groups: ["oc_team"], allowlist: ["ou_member"] });
+    assert.deepEqual(await changeAllowlist(stateDir, credentials.appId, (users) => users.add("ou_first")),
+      { users: ["ou_member"], changed: false });
+    assert.deepEqual(await loadConfig(stateDir), rotated);
+
+    const other = await saveCredentials(stateDir, { ...credentials, appId: "cli_other" });
+    assert.equal(other.adminId, undefined);
+    assert.deepEqual(other.groups ?? [], []);
+    assert.deepEqual(other.allowlist, []);
+    await assert.rejects(changeAllowlist(stateDir, credentials.appId, (users) => users.add("ou_stale")), /App ID/);
+    await assert.rejects(saveCredentials(stateDir, { ...credentials, adminId: "oc_team" }), /adminId/);
+    assert.deepEqual(await loadConfig(stateDir), other);
+    const rebound = await saveCredentials(stateDir, { ...credentials, adminId: "ou_new" });
+    assert.equal(rebound.adminId, "ou_new");
+    assert.deepEqual(await loadConfig(stateDir), rebound);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("concurrent v2 writers preserve disjoint fields and invalid command updates are atomic", async () => {
   const root = await mkdtemp(join(tmpdir(), "lark-v2-writers-"));
   try {
     const stateDir = await prepareState(join(root, "project"), ".pi");
     await writePrivateJson(join(stateDir, "config.json"), v2({
+      adminId: "ou_admin", groups: ["oc_granted"],
       commands: { lint: { argv: ["bun", "run", "lint"] }, test: { argv: ["bun", "test"] } },
     }));
     const results = await Promise.allSettled([
@@ -205,6 +243,8 @@ test("concurrent v2 writers preserve disjoint fields and invalid command updates
     assert(results.every((result) => result.status === "fulfilled"), results.map((result) => result.status === "rejected" ? String(result.reason) : "ok").join(","));
     const final = await loadConfig(stateDir) as any;
     assert.equal(final.enabled, false);
+    assert.equal(final.adminId, "ou_admin");
+    assert.deepEqual(final.groups, ["oc_granted"]);
     assert.deepEqual(final.allowlist, ["ou_alpha000001", "ou_beta000002"]);
     assert.equal(final.pushTarget.chatId, "oc_team_group");
     assert.deepEqual(final.commands, {

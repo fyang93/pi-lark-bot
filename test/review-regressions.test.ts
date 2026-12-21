@@ -57,7 +57,7 @@ function makeConfig(overrides: Partial<BotConfigV2> = {}): BotConfigV2 {
   const appId = overrides.appId ?? "cli_review";
   return {
     version: 2, brand: "feishu", domain: "feishu", appId, appSecret: SECRET,
-    enabled: true, allowlist: ["ou_alice"], pushTarget: null, commands: {},
+    enabled: true, adminId: "ou_admin", allowlist: ["ou_alice"], pushTarget: null, commands: {},
     ...overrides,
   };
 }
@@ -167,7 +167,7 @@ test("P0-2: startup handshake re-reads config before admitting messages", async 
   };
   const workers = new FakeWorkers();
   const bot = new BotController({ config: await loadConfig(env.stateDir) as BotConfigV2, stateDir: env.stateDir, transport, workers,
-    projectDir: env.project, authorizeUser: async () => false });
+    projectDir: env.project });
   try {
     const starting = bot.start();
     await started;
@@ -178,7 +178,7 @@ test("P0-2: startup handshake re-reads config before admitting messages", async 
     assert.equal(bot.status.allowlisted, 0);
     assert.deepEqual(await invocations(env.log), []);
     assert.deepEqual(workers.calls, []);
-    assert(transport.sends.some((send) => send.replyTo === "during-handshake" && send.text.includes("拒绝")));
+    assert(!transport.sends.some((send) => send.replyTo === "during-handshake"));
   } finally { await bot.stop(); await rm(env.root, { recursive: true, force: true }); }
 
   // Disabling during handshake fails startup closed instead of keeping old authorization.
@@ -193,7 +193,7 @@ test("P0-2: startup handshake re-reads config before admitting messages", async 
   const disabledTransport = new FakeTransport();
   disabledTransport.onStart = async () => { disabledStarted(); await disabledGate; };
   const disabledBot = new BotController({ config: await loadConfig(disabledEnv.stateDir) as BotConfigV2, stateDir: disabledEnv.stateDir,
-    transport: disabledTransport, workers: new FakeWorkers(), projectDir: disabledEnv.project, authorizeUser: async () => false });
+    transport: disabledTransport, workers: new FakeWorkers(), projectDir: disabledEnv.project });
   try {
     const starting = disabledBot.start();
     await disabledStart;
@@ -214,7 +214,7 @@ test("P0-3: deleting config.json at runtime stops admission instead of reusing o
   await writePrivateJson(env.configPath, config);
   const transport = new FakeTransport(), workers = new FakeWorkers();
   const bot = new BotController({ config: await loadConfig(env.stateDir) as BotConfigV2, stateDir: env.stateDir, transport, workers,
-    projectDir: env.project, authorizeUser: async () => false });
+    projectDir: env.project });
   try {
     await bot.start();
     await rm(env.configPath);
@@ -234,7 +234,7 @@ test("P1-1: post commands carrying image/file resources are rejected for both co
   await writePrivateJson(env.configPath, config);
   const transport = new FakeTransport(), workers = new FakeWorkers();
   const bot = new BotController({ config: await loadConfig(env.stateDir) as BotConfigV2, stateDir: env.stateDir, transport, workers,
-    projectDir: env.project, authorizeUser: async () => false });
+    projectDir: env.project });
   try {
     await bot.start();
     await bot.receive(msg("img", "/ping[图片]", { resourceReferences: [{ key: "img_k", name: "image.bin", type: "image", apiType: "image" }] }));
@@ -265,7 +265,7 @@ test("P1-2: queued commands re-check authorization and definition; changed/delet
   workers.onRun = async (_key, text) => { if (text === "hold") { holdStarted(); await gate; } };
   const transport = new FakeTransport();
   const bot = new BotController({ config: await loadConfig(env.stateDir) as BotConfigV2, stateDir: env.stateDir, transport, workers,
-    projectDir: env.project, authorizeUser: async () => false });
+    projectDir: env.project });
   try {
     await bot.start();
     await bot.receive(msg("hold", "hold"));
@@ -294,7 +294,7 @@ test("P1-2: queued commands re-check authorization and definition; changed/delet
   deletedWorkers.onRun = async (_key, text) => { if (text === "hold") { deletedHoldStarted(); await deletedGate; } };
   const deletedTransport = new FakeTransport();
   const deletedBot = new BotController({ config: await loadConfig(deletedEnv.stateDir) as BotConfigV2, stateDir: deletedEnv.stateDir,
-    transport: deletedTransport, workers: deletedWorkers, projectDir: deletedEnv.project, authorizeUser: async () => false });
+    transport: deletedTransport, workers: deletedWorkers, projectDir: deletedEnv.project });
   try {
     await deletedBot.start();
     await deletedBot.receive(msg("hold-d", "hold"));
@@ -323,7 +323,7 @@ test("P1-2: queued commands re-check authorization and definition; changed/delet
   revokedWorkers.onRun = async (_key, text) => { if (text === "hold") { revokedHoldStarted(); await revokedGate; } };
   const revokedTransport = new FakeTransport();
   const revokedBot = new BotController({ config: await loadConfig(revokedEnv.stateDir) as BotConfigV2, stateDir: revokedEnv.stateDir,
-    transport: revokedTransport, workers: revokedWorkers, projectDir: revokedEnv.project, authorizeUser: async () => false });
+    transport: revokedTransport, workers: revokedWorkers, projectDir: revokedEnv.project });
   try {
     await revokedBot.start();
     await revokedBot.receive(msg("hold-r", "hold"));
@@ -335,7 +335,7 @@ test("P1-2: queued commands re-check authorization and definition; changed/delet
     releaseRevoked();
     await revokedBot.drain();
     assert.deepEqual(await invocations(revokedEnv.log), []);
-    assert(revokedTransport.sends.find((send) => send.replyTo === "queued-revoke")?.text.includes("拒绝"));
+    assert(!revokedTransport.sends.some((send) => send.replyTo === "queued-revoke"));
     assert.deepEqual(revokedWorkers.calls.map((call) => call.text), ["hold"]);
   } finally { await revokedBot.stop(); await rm(revokedEnv.root, { recursive: true, force: true }); }
 });
@@ -432,7 +432,7 @@ test("direct config edits are authoritative; only explicit relink resets app-own
   const env = await setupProject();
   const edited = {
     version: 2, brand: "feishu", domain: "feishu", appId: "cli_new", appSecret: "NEW-SECRET",
-    enabled: true, allowlist: ["ou_alice"],
+    enabled: true, adminId: "ou_admin", allowlist: ["ou_alice"],
     pushTarget: { version: 1, appId: "cli_new", chatId: "oc_old", chatType: "group", setBy: "", setAt: "" },
     commands: { ping: { argv: ["echo", "fixed"] } },
   };
@@ -460,7 +460,7 @@ test("startup snapshot applies the same config version even if the file changes 
   transport.onStart = async () => { started(); await gate; };
   const workers = new FakeWorkers();
   const bot = new BotController({ config: await loadConfig(env.stateDir) as BotConfigV2, stateDir: env.stateDir,
-    transport, workers, projectDir: env.project, authorizeUser: async () => false });
+    transport, workers, projectDir: env.project });
   try {
     const starting = bot.start();
     await handshake;
@@ -471,7 +471,7 @@ test("startup snapshot applies the same config version even if the file changes 
     await bot.receive(msg("after", "/ping"));
     await bot.drain();
     assert.deepEqual(await invocations(env.log), []);
-    assert(transport.sends.some((send) => send.replyTo === "after" && send.text.includes("拒绝")));
+    assert(!transport.sends.some((send) => send.replyTo === "after"));
     assert.deepEqual(workers.calls, []);
   } finally { await bot.stop(); await rm(env.root, { recursive: true, force: true }); }
 });
@@ -530,7 +530,7 @@ test("real Lark post parsing with special attachment filenames never lets a conf
   const transport = new LarkTransport(loaded, undefined, sdk, undefined, env.project);
   const workers = new FakeWorkers();
   const bot = new BotController({ config: loaded, stateDir: env.stateDir, transport, workers,
-    projectDir: env.project, authorizeUser: async () => false });
+    projectDir: env.project });
   try {
     const starting = bot.start();
     await readyEvent;

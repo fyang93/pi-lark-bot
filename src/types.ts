@@ -1,4 +1,5 @@
 export const MAX_PROMPT_BYTES = 64_000;
+export const MAX_PUSH_BYTES = 64_000;
 
 export class CardUpdateRateLimit extends Error {
   constructor() { super("Lark 接口限制了卡片更新频率。"); }
@@ -28,6 +29,8 @@ export interface BotConfigV2 {
   appId: string;
   appSecret: string;
   enabled: boolean;
+  adminId?: string;
+  groups?: string[];
   allowlist: string[];
   pushTarget: PushTarget | null;
   commands: Record<string, BotCommandConfig>;
@@ -48,6 +51,9 @@ export interface IncomingMessage {
   commandText?: string;
   chatType?: "p2p" | "group";
   mentionedBot?: boolean;
+  /** Only trusted plain-text events may supply normalized management input. */
+  managementText?: string;
+  mentionedUsers?: string[];
   /** The directly quoted/replied-to message, if any. */
   parentMessageId?: string;
   /** Resources embedded in a rich post message; resolved after authorization. */
@@ -80,13 +86,12 @@ export interface PushTarget {
   setAt: string;
 }
 
+export type Endpoint = { cwd: string; appId: string; token: string; socket: string; ownerToken: string };
+
 /** Worker-initiated request over the controller IPC socket. */
 export type WorkerRequest =
   | { action: "push"; text: string }
-  | { action: "send-file"; path: string; name?: string }
-  | { action: "set-target" }
-  | { action: "clear-target" }
-  | { action: "target-status" };
+  | { action: "send-file"; path: string; name?: string };
 export interface WorkerResponse { ok: boolean; text: string }
 
 /** Chat output only. `done` ends a reply bubble, not an input delivery or background task. */
@@ -95,9 +100,11 @@ export type WorkerEvent =
   | { type: "text"; text: string }
   | { type: "done"; text: string; error?: boolean };
 
+export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType">;
+
 export interface ConversationWorker {
   /** Resolves on Pi handoff, not completion. The sink receives chat-wide output until replaced/closed. */
-  run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal): Promise<void>;
+  run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void>;
   /** Abort the current Pi operation without opening a new pane. */
   interrupt?(): Promise<void>;
   close(): Promise<void>;

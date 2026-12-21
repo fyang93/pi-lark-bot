@@ -4,7 +4,7 @@ import { open, realpath } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { CardUpdateRateLimit, type BotConfig, type BotTransport, type IncomingMessage } from "./types.ts";
-import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.js";
+import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.ts";
 
 /** The SDK surface used here; exported so integration tests can supply a real-shaped fake. */
 export interface LarkSdk {
@@ -170,7 +170,7 @@ export class LarkTransport implements BotTransport {
     return id;
   }
 
-  /** Resolve directly quoted resources after authorization; one failed resource never drops the text request. */
+  /** Resolve direct and quoted resources after authorization; one failed resource never drops the text request. */
   async prepareMessage(message: IncomingMessage): Promise<IncomingMessage> {
     if (!message.parentMessageId && !message.resourceReferences?.length) return message;
     const candidates: Array<ReferencedResource & { sourceMessageId: string }> =
@@ -298,46 +298,32 @@ export class LarkTransport implements BotTransport {
     // Decide whether the message is addressed to this bot before judging its
     // content: an unsupported message in a group we merely sit in stays silent,
     // but one aimed at us must never disappear without an answer.
-    const mentioned = Array.isArray(message.mentions) && this.botOpenId
-      ? message.mentions.filter((mention: any) => mention?.id?.open_id === this.botOpenId)
-      : [];
-    if (group) {
-      if (!this.botOpenId) {
-        this.report("Lark bot identity is unknown, so group mentions cannot be matched");
-        return undefined;
-      }
-      if (!Array.isArray(message.mentions)) return undefined;
-      if (!mentioned.length) return undefined; // @all or mentioning somebody else is not a bot command
+    const mentions = Array.isArray(message.mentions) ? message.mentions : [];
+    const botMentions = this.botOpenId ? mentions.filter((mention: any) => mention?.id?.open_id === this.botOpenId) : [];
+    if (group && !botMentions.length) {
+      if (!this.botOpenId) this.report("Lark bot identity is unknown, so group mentions cannot be matched");
+      return;
     }
-    // A mention placeholder is a key like "@_user_1", never the text the sender
-    // typed. Leaving one in a direct message hid "/new" behind it, so the
-    // command went to the model, which confirmed a reset that never happened.
-    const mentionKeys: string[] = mentioned
-      .map((mention: any) => mention.key)
-      .filter((key: any) => typeof key === "string" && key.length > 0);
+    // Strip whole bot tokens in both DMs and groups without eating the prefix
+    // of another mention (e.g. @_user_1 vs @_user_10) or changing human tokens.
+    const botKeys = new Set(botMentions.map((mention: any) => mention.key));
+    const stripBot = (text: string) => text.replace(/@_user_\d+/g, key => botKeys.has(key) ? "" : key).trim();
 
     // Addressed but unusable: hand it on anyway, carrying the reason. The
-    // controller answers it after the allowlist check, so an unauthorized
-    // sender still gets no more than the usual refusal.
-    const deliver = (text: string, unsupported?: IncomingMessage["unsupported"]) => this.dispatch(message, userId, text, group, unsupported);
+    // controller answers it only after authorization, ignoring unknown senders.
+    const deliver = (text: string, unsupported: NonNullable<IncomingMessage["unsupported"]>) =>
+      this.dispatch(message, userId, text, { unsupported });
+    if (!["file", "image", "text", "post"].includes(message.message_type)) return deliver(`(${message.message_type})`, "message_type");
     let content: unknown;
-    if (["file", "image"].includes(message.message_type)) {
-      try { content = JSON.parse(message.content); } catch { return deliver("(unparsable)", "content"); }
-      let resources: ReferencedResource[];
-      try { resources = referencedResources(message.message_type, content); }
-      catch (error) {
-        debugLog("parse-error", { messageId: message.message_id, messageType: message.message_type,
-          error: error instanceof Error ? error.message : String(error) });
-        return deliver("(message content could not be parsed)", "content");
-      }
-      if (!resources.length) return deliver(`(${message.message_type})`, "message_type");
-      // Keep the user's prompt empty; the attachment metadata is passed separately.
-      return this.dispatch(message, userId, "", group, undefined, resources);
-    }
-    if (!["text", "post"].includes(message.message_type)) return deliver(`(${message.message_type})`, "message_type");
     try { content = JSON.parse(message.content); } catch { return deliver("(unparsable)", "content"); }
     let parsed: { text: string; resources: ReferencedResource[]; commandText?: string };
     try {
+      if (message.message_type === "file" || message.message_type === "image") {
+        const resources = referencedResources(message.message_type, content);
+        if (!resources.length) return deliver(`(${message.message_type})`, "message_type");
+        // The controller resolves these only after authorization. Never use a filename as a prompt.
+        return this.dispatch(message, userId, "", { resources });
+      }
       parsed = message.message_type === "post" ? parsePost(content) : parseText(content);
     } catch (error) {
       // Parsing must never turn a received event into a silent drop.
@@ -346,14 +332,7 @@ export class LarkTransport implements BotTransport {
       return deliver("(message content could not be parsed)", "content");
     }
     debugLog("parsed", { messageId: message.message_id, text: parsed.text, resources: parsed.resources });
-    let text = parsed.text;
-    let commandText = parsed.commandText;
-    for (const key of mentionKeys) {
-      if (text.includes(key)) text = text.split(key).join("");
-      if (commandText?.includes(key)) commandText = commandText.split(key).join("");
-    }
-    text = text.trim();
-    commandText = commandText?.trim();
+    const text = stripBot(parsed.text);
     if (!text && !parsed.resources.length) {
       // An addressed post was received, but its payload shape is unsupported.
       // Report that explicitly instead of misleading the user with the empty-mention hint.
@@ -361,23 +340,28 @@ export class LarkTransport implements BotTransport {
         ? deliver("(post content unavailable)", "content")
         : deliver("(empty)", "empty_text");
     }
-    return this.dispatch(message, userId, text, group, undefined, parsed.resources, commandText);
+    return this.dispatch(message, userId, text, {
+      resources: parsed.resources,
+      ...(parsed.commandText !== undefined ? { commandText: stripBot(parsed.commandText) } : {}),
+      ...managementFields(message, content, this.botOpenId),
+    });
   }
 
-  private async dispatch(message: any, userId: string, text: string, group: boolean, unsupported?: IncomingMessage["unsupported"], resources: ReferencedResource[] = [], commandText?: string): Promise<void> {
+  private async dispatch(message: any, userId: string, text: string,
+    { resources = [], ...fields }: Pick<IncomingMessage, "unsupported" | "commandText" | "managementText" | "mentionedUsers"> &
+      { resources?: ReferencedResource[] }): Promise<void> {
     // The SDK only hands over an event across a live connection, so what
     // matters is whether this transport was stopped, not which phase of the
     // connection lifecycle a status flag happens to hold.
     if (this._state === "stopped" || !this.onMessage) return;
     try {
       await this.onMessage({ id: message.message_id, userId, chatId: message.chat_id, text,
-        ...(commandText !== undefined ? { commandText } : {}),
+        ...fields,
         ...(resources.length ? { resourceReferences: resources.map((resource) => ({ key: resource.key, name: resource.name,
           type: resource.type === "image" ? "image" as const : "file" as const,
           apiType: resource.apiType === "image" ? "image" as const : "file" as const })) } : {}),
-        ...(unsupported ? { unsupported } : {}),
         ...(typeof message.parent_id === "string" && message.parent_id ? { parentMessageId: message.parent_id } : {}),
-        ...(group ? { chatType: "group" as const, mentionedBot: true } : {}) });
+        ...(message.chat_type === "group" ? { chatType: "group" as const, mentionedBot: true } : {}) });
     } catch (_error) { this.report("Lark message handler failed"); }
   }
 
@@ -501,6 +485,42 @@ interface ReferencedResource {
   apiType: "file" | "image";
 }
 
+/**
+ * Only direct text can carry management input. Match the original, unstripped
+ * body one-to-one with event mentions; a literal @user or a pasted @_user_N
+ * must never stand in for a real mention. IDs follow text order, not SDK order.
+ */
+function managementFields(message: any, content: unknown, botId?: string): Pick<IncomingMessage, "managementText" | "mentionedUsers"> {
+  if (!botId || message.message_type !== "text" || message.parent_id || message.root_id || message.thread_id ||
+      !content || typeof content !== "object" || !("text" in content) || typeof content.text !== "string" ||
+      Object.keys(content).length !== 1) return {};
+  const { mentions = [] } = message;
+  if (!Array.isArray(mentions)) return {};
+  const pending = new Map<string, string>();
+  const ids = new Set<string>();
+  for (const mention of mentions) {
+    const key = mention?.key, id = mention?.id?.open_id;
+    if (typeof key !== "string" || !/^@_user_\d+$/.test(key) || pending.has(key) ||
+        typeof id !== "string" || !/^ou_[A-Za-z0-9_-]+$/.test(id) || ids.has(id)) return {};
+    if (id !== botId && mention.mentioned_type !== undefined && mention.mentioned_type !== "user") return {};
+    pending.set(key, id);
+    ids.add(id);
+  }
+
+  const mentionedUsers: string[] = [];
+  let valid = true;
+  const managementText = content.text.replace(/@_user_\d+(?!\w)|@/g, key => {
+    const id = pending.get(key);
+    if (!id) { valid = false; return key; }
+    pending.delete(key);
+    if (id === botId) return " ";
+    mentionedUsers.push(id);
+    return "@user";
+  }).trim();
+  if (!valid || pending.size || !managementText) return {};
+  return { managementText, ...(mentionedUsers.length ? { mentionedUsers } : {}) };
+}
+
 function parseText(value: unknown): { text: string; resources: ReferencedResource[] } {
   const text = value && typeof value === "object" && typeof (value as any).text === "string" ? (value as any).text : "";
   return { text, resources: [] };
@@ -543,7 +563,7 @@ function parsePost(value: unknown): { text: string; resources: ReferencedResourc
 
 function referencedResources(messageType: unknown, value: unknown): ReferencedResource[] {
   const content = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const validKey = (key: unknown): key is string => typeof key === "string" && key.length > 0 && key.length <= 4096;
+  const validKey = (key: unknown): key is string => typeof key === "string" && key.length <= 4096 && /^\S+$/.test(key);
   const suppliedName = typeof content.file_name === "string" && content.file_name ? content.file_name : undefined;
   switch (messageType) {
     case "file":

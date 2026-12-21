@@ -21,7 +21,7 @@ test("registers with begin, addon URL, pending poll, and returns credentials", a
   }) as typeof fetch;
   let shown = "";
   const result = await registerBot({ brand: "feishu", signal: new AbortController().signal, onUrl: (url) => { shown = url; } });
-  assert.deepEqual(result, { appId: "cli_new", appSecret: "secret", brand: "feishu" });
+  assert.deepEqual(result, { appId: "cli_new", appSecret: "secret", brand: "feishu", adminId: "ou_owner" });
   assert.equal(calls[0]!.body, "action=begin&archetype=PersonalAgent&auth_method=client_secret&request_user_info=open_id+tenant_brand");
   assert.match(shown, /createOnly=true/);
   const addons = JSON.parse(gunzipSync(Buffer.from(new URL(shown).searchParams.get("addons")!, "base64url")).toString("utf8"));
@@ -72,6 +72,15 @@ test("permission checks distinguish tenant grants, missing grants and an unavail
   }) as typeof fetch;
   const signal = new AbortController().signal;
   assert.deepEqual(await missingBotPermissions(config, signal), []);
+  const withoutUpload = required.filter(name => name !== "im:resource:upload")
+    .map(scope_name => ({ scope_name, scope_type: "tenant", grant_status: 1 }));
+  scopes = [...withoutUpload, { scope_name: "im:resource", scope_type: "tenant", grant_status: 1 }];
+  assert.deepEqual(await missingBotPermissions(config, signal), []);
+  scopes = [...withoutUpload,
+    { scope_name: "im:resource", scope_type: "user", grant_status: 1 },
+    { scope_name: "im:resource", scope_type: "tenant", grant_status: 0 },
+  ];
+  assert.deepEqual(await missingBotPermissions(config, signal), ["im:resource:upload"]);
   scopes = required.map((scope_name, index) => ({ scope_name, scope_type: index === 0 ? "user" : "tenant", grant_status: index === 1 ? 0 : 1 }));
   const missing = await missingBotPermissions(config, signal);
   assert.deepEqual(missing, required.slice(0, 2));
@@ -94,9 +103,23 @@ test("connects an existing app through its QR authorization", async () => {
   }) as typeof fetch;
   const result = await registerBot({ brand: "feishu", allowExistingApp: true, signal: new AbortController().signal, onUrl: (url) => { shown = url; } });
   assert.equal(result.appId, "cli_existing");
+  assert.equal(result.adminId, undefined);
   const qrUrl = new URL(shown);
   assert.equal(qrUrl.searchParams.has("clientID"), false);
   assert.equal(qrUrl.searchParams.has("createOnly"), false);
+});
+
+test("only a valid user_info.open_id from the successful poll identifies the scanner", async () => {
+  for (const open_id of [undefined, null, 42, "ou_", "ou_a b", "oc_team", "on_union", "ou_" + "a".repeat(256)]) {
+    let n = 0;
+    globalThis.fetch = (async () => {
+      if (++n === 1) return response({ verification_uri_complete: "https://open.feishu.cn/v", device_code: "d", interval: 0.001 });
+      if (n === 2) return response({ error: "authorization_pending", user_info: { open_id: "ou_pending" } }, 400);
+      return response({ client_id: "cli_ok", client_secret: "s", open_id: "ou_top", user_info: { open_id, user_id: "ou_other" } });
+    }) as typeof fetch;
+    const result = await registerBot({ brand: "feishu", signal: new AbortController().signal, onUrl() {} });
+    assert.deepEqual(result, { appId: "cli_ok", appSecret: "s", brand: "feishu" });
+  }
 });
 
 test("bootstraps Lark authorization on Feishu then switches polling to Lark", async () => {
@@ -105,10 +128,11 @@ test("bootstraps Lark authorization on Feishu then switches polling to Lark", as
   globalThis.fetch = (async (input) => {
     urls.push(String(input)); n++;
     return n === 1 ? response({ verification_uri_complete: "https://open.larksuite.com/v", device_code: "d", expires_in: 60, interval: 0.001 })
-      : response(n === 2 ? { user_info: { tenant_brand: "lark" }, error: "authorization_pending" } : { client_id: "cli_l", client_secret: "s", user_info: { tenant_brand: "lark" } }, n === 2 ? 400 : 200);
+      : response(n === 2 ? { user_info: { tenant_brand: "lark" }, error: "authorization_pending" } : { client_id: "cli_l", client_secret: "s", user_info: { tenant_brand: "lark", open_id: "ou_owner" } }, n === 2 ? 400 : 200);
   }) as typeof fetch;
   const result = await registerBot({ brand: "lark", signal: new AbortController().signal, onUrl: () => {} });
   assert.equal(result.brand, "lark");
+  assert.equal(result.adminId, "ou_owner");
   assert.equal(urls[0]!.startsWith("https://accounts.feishu.cn/"), true);
   assert.equal(urls[1]!.startsWith("https://accounts.feishu.cn/"), true);
   assert.equal(urls[2]!.startsWith("https://accounts.larksuite.com/"), true);

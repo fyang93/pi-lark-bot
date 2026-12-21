@@ -1,82 +1,102 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Input, Text, matchesKey } from "@earendil-works/pi-tui";
-import { registerBot } from "./registration.ts";
+import { Text, matchesKey } from "@earendil-works/pi-tui";
+import { missingBotPermissions, permissionLauncher, registerBot, type RegisteredBot } from "./registration.ts";
 import type { BotConfig } from "./types.ts";
 import { validateConfig } from "./storage.ts";
 import { renderQrCode } from "./qr.ts";
 
-async function secretInput(ctx: ExtensionContext, signal: AbortSignal): Promise<string | undefined> {
-  return ctx.ui.custom<string | undefined>((tui, _theme, _keys, done) => {
-    const input = new Input();
-    let finished = false;
-    const finish = (value: string | undefined) => {
-      if (finished) return;
-      finished = true; signal.removeEventListener("abort", abort); done(value);
+type ConnectedBot = BotConfig & { adminId?: string };
+
+/** The launcher has no completion callback. Only a fresh tenant scope check proves success. */
+export async function requestBotPermissions(ctx: ExtensionContext, config: RegisteredBot, missing: string[], signal: AbortSignal) {
+  if (signal.aborted) return undefined;
+  return ctx.ui.custom<string[] | undefined>((tui, _theme, _keys, done) => {
+    const controller = new AbortController();
+    let remaining: string[] | undefined = missing;
+    let checking = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const dispose = () => {
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      signal.removeEventListener("abort", finish);
+      controller.abort();
     };
-    const abort = () => finish(undefined);
-    input.onSubmit = finish;
-    input.onEscape = abort;
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort();
+    function finish() {
+      if (controller.signal.aborted) return;
+      dispose();
+      done(remaining);
+    }
+    const deadline = setTimeout(finish, 180_000);
+    signal.addEventListener("abort", finish, { once: true });
+    const prompt = (scopes: string[]) => {
+      const url = permissionLauncher(config, scopes);
+      return `请应用管理员扫码确认权限，按需审批或发布：${scopes.join(", ")}\n${renderQrCode(url)}\n二维码显示不全时打开：\n${url}`;
+    };
+    let displayed = missing;
+    let text = prompt(displayed);
+    async function check() {
+      if (checking || controller.signal.aborted) return;
+      clearTimeout(timer);
+      checking = true;
+      const result = await missingBotPermissions(config, controller.signal);
+      if (controller.signal.aborted) return;
+      checking = false;
+      remaining = result;
+      if (result?.length === 0) return finish();
+      if (result && result.join(",") !== displayed.join(",")) {
+        displayed = result;
+        text = prompt(displayed);
+      }
+      timer = setTimeout(check, 5000);
+      tui.requestRender();
+    }
+    timer = setTimeout(check, 5000);
+    if (signal.aborted) queueMicrotask(finish);
     return {
-      render: (width: number) => new Text(`App Secret (hidden)\n${"•".repeat(Math.min(input.getValue().length, 48))}\nEnter to confirm · Esc to cancel`, 0, 0).render(width),
+      render(width: number) {
+        const status = remaining ? "等待授权生效" : "暂时无法查询权限";
+        return new Text(`${text}\n${status} · 每 5 秒复查，最多 3 分钟 · Enter 立即复查 · Esc 稍后处理`, 0, 0).render(width);
+      },
       invalidate() {},
       handleInput(data: string) {
-        if (matchesKey(data, "ctrl+c")) abort();
-        else input.handleInput(data);
-        tui.requestRender();
+        if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) finish();
+        else if (matchesKey(data, "enter")) void check();
       },
-      dispose() { signal.removeEventListener("abort", abort); },
+      dispose,
     };
   });
 }
 
-export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Promise<BotConfig | undefined> {
-  const mode = await ctx.ui.select("Connect bot (project-local; does not start listening)", [
-    "Register a new bot (recommended)", "Connect an existing bot with a QR code", "Enter existing App ID / App Secret",
-  ], { signal });
-  if (!mode || signal.aborted) return;
-  if (mode.startsWith("Enter")) {
-    const brandChoice = await ctx.ui.select("Platform", ["Feishu", "Lark"], { signal });
-    if (!brandChoice || signal.aborted) return;
-    const brand = brandChoice === "Feishu" ? "feishu" : "lark";
-    const appId = await ctx.ui.input("App ID", "cli_…", { signal });
-    if (!appId || signal.aborted) return;
-    const appSecret = await secretInput(ctx, signal);
-    if (!appSecret || signal.aborted) return;
-    return validateConfig({ version: 1, brand, appId: appId.trim(), appSecret: appSecret.trim() });
-  }
-
-  const brand = "feishu" as const;
-  const connectExisting = mode.startsWith("Connect an existing");
-  return ctx.ui.custom<BotConfig | undefined>((tui, _theme, _keys, done) => {
+export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Promise<ConnectedBot | undefined> {
+  if (signal.aborted) return;
+  return ctx.ui.custom<ConnectedBot | undefined>((tui, _theme, _keys, done) => {
     const controller = new AbortController();
     const abort = () => { controller.abort(); finish(undefined); };
     let finished = false;
-    const finish = (value: BotConfig | undefined) => {
+    const finish = (value: ConnectedBot | undefined) => {
       if (finished) return;
       finished = true;
       signal.removeEventListener("abort", abort);
       done(value);
     };
-    let text = "Requesting authorization URL…\nEsc to cancel";
+    let text = "正在获取飞书 / Lark 二维码… · Esc 取消";
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) { abort(); }
-    else void registerBot({ brand, signal: controller.signal,
-      allowExistingApp: connectExisting,
+    else void registerBot({ brand: "feishu", signal: controller.signal,
+      // Let the official page offer both creation and selection after scanning.
+      allowExistingApp: true,
       onUrl(url, expiresIn) {
         if (finished) return;
-        const action = connectExisting ? "select and connect an existing bot, then confirm the required permission/event additions" : "create a new bot";
-        text = `Use Lark / Feishu to scan this official QR code to ${action} (expires in ${expiresIn}s):\n\n${renderQrCode(url)}\n\nWaiting for authorization… · Esc to cancel\nIf the code wraps, widen the terminal; alternatively open:\n${url}\n\nCredentials are saved only in this project, not the system keychain.`;
+        text = `用飞书 / Lark 扫码创建或连接机器人 · ${expiresIn}s · Esc 取消\n首次绑定时扫码账号将成为管理员，请勿分享二维码或链接。\n${renderQrCode(url)}\n若二维码显示不全，请加宽终端或打开：\n${url}`;
         tui.requestRender();
       },
-    }).then(async (result) => {
+    }).then((result) => {
       if (finished) return;
-      finish(validateConfig({ version: 1, brand: result.brand, appId: result.appId,
-        appSecret: result.appSecret }));
+      const config = validateConfig({ version: 1, ...result });
+      finish(result.adminId ? { ...config, adminId: result.adminId } : config);
     }).catch(() => {
       if (finished) return;
-      text = "授权失败、被拒绝或已过期。按 Esc 返回重试，或手动输入已有凭据。";
+      text = "授权失败、被拒绝或已过期。按 Esc 返回并重新扫码。";
       tui.requestRender();
     });
     return {

@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { privateDir, writePrivateJson } from "./storage.ts";
-import type { BotConfig, ConversationWorker, ModelSpec, WorkerEvent, WorkerFactory, WorkerRequest, WorkerResponse } from "./types.ts";
+import { MAX_PUSH_BYTES } from "./types.ts";
+import type { BotConfig, ConversationWorker, ModelSpec, Sender, WorkerEvent, WorkerFactory, WorkerRequest, WorkerResponse } from "./types.ts";
 
 import { closeSurface, createSurface, nameAgent } from "./herdr.ts";
 
@@ -30,10 +31,9 @@ export interface HerdrWorkersOptions {
 }
 
 /** A worker may only ask for these; it never supplies a chat ID of its own. */
-const MAX_REQUEST_TEXT = 64_000;
 function parseRequest(message: any): WorkerRequest | undefined {
   if (message.action === "push") {
-    return typeof message.text === "string" && message.text && Buffer.byteLength(message.text) <= MAX_REQUEST_TEXT
+    return typeof message.text === "string" && message.text && Buffer.byteLength(message.text) <= MAX_PUSH_BYTES
       ? { action: "push", text: message.text } : undefined;
   }
   if (message.action === "send-file") {
@@ -41,8 +41,7 @@ function parseRequest(message: any): WorkerRequest | undefined {
       (message.name === undefined || typeof message.name === "string" && message.name.length <= 240)
       ? { action: "send-file", path: message.path, name: message.name } : undefined;
   }
-  return ["set-target", "clear-target", "target-status"].includes(message.action)
-    ? { action: message.action } as WorkerRequest : undefined;
+  return undefined;
 }
 export interface PaneSnapshot { userId: string; paneId?: string; sessionFile: string; connected: boolean }
 function sessionKey(appId: string, userId: string): string {
@@ -218,10 +217,10 @@ class PaneWorker implements ConversationWorker {
     });
   }
 
-  async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal): Promise<void> {
+  async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void> {
     signal?.throwIfAborted();
     this.onEvent = onEvent;
-    await this.deliver({ type: "prompt", text });
+    await this.deliver({ type: "prompt", text, sender });
   }
   interrupt(): Promise<void> { return this.deliver({ type: "abort" }); }
   private async deliver(payload: object): Promise<void> {
@@ -323,24 +322,21 @@ export class HerdrWorkers implements WorkerFactory {
     this.entries.set(userId, entry);
     return entry.promise;
   }
-  async reset(userId: string): Promise<void> {
+  private async closeEntry(userId: string): Promise<void> {
     const entry = this.entries.get(userId);
-    if (entry) {
-      await entry.worker.close();
-      await entry.promise.catch(() => {});
-      if (this.entries.get(userId) === entry) this.entries.delete(userId);
-    }
+    if (!entry) return;
+    await entry.worker.close();
+    await entry.promise.catch(() => {});
+    if (this.entries.get(userId) === entry) this.entries.delete(userId);
+  }
+  async reset(userId: string): Promise<void> {
+    await this.closeEntry(userId);
     await rm(sessionPath(this.options, userId), { force: true });
   }
   async getModel(userId: string): Promise<ModelSpec | undefined> { return savedModel(sessionPath(this.options, userId)); }
   async setModel(userId: string, model: ModelSpec): Promise<void> {
     if (this.closed) throw new Error("HerdrWorkers is closed");
-    const entry = this.entries.get(userId);
-    if (entry) {
-      await entry.worker.close();
-      await entry.promise.catch(() => {});
-      if (this.entries.get(userId) === entry) this.entries.delete(userId);
-    }
+    await this.closeEntry(userId);
     const path = sessionPath(this.options, userId);
     await privateDir(dirname(path));
     // Pi defers new files until a conversation starts; a model choice must survive even before the first prompt.

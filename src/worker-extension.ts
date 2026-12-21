@@ -93,7 +93,11 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         socket?.destroy(); return;
       }
       try {
-        pi.sendMessage({ customType: "lark_input", content: message.text, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+        // Carry the sender with each queued input, never as mutable chat-wide state.
+        const content = message.sender
+          ? `[Lark sender: ${JSON.stringify(message.sender)}]\n${message.text}`
+          : message.text;
+        pi.sendMessage({ customType: "lark_input", content, display: true }, { triggerTurn: true, deliverAs: "followUp" });
         // Only confirms handoff to Pi, never model completion. Do not retry an
         // uncertain delivery: Pi may have already queued or executed it.
         send({ type: "accepted", id: message.id });
@@ -104,7 +108,6 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   if (socketPath) registerPushTools(pi, {
     push: (value) => request({ action: "push", text: value }),
     sendFile: (path, name) => request({ action: "send-file", path, name }),
-    target: (action) => request({ action: action === "set" ? "set-target" : action === "clear" ? "clear-target" : "target-status" }),
   });
   pi.on("session_start", (_event, eventCtx) => {
     ctx = eventCtx;

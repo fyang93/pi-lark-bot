@@ -166,6 +166,17 @@ test("long idle periods do not close the bridge", { timeout: 3000 }, async (t) =
   assert.equal(h.shutdowns, 0); assert.equal(h.aborts, 0);
 });
 
+test("group follow-ups retain their individual senders and expose no management tool", async (t) => {
+  const h = await harness(t);
+  assert(!h.tools.has("lark_push_target"));
+  for (const userId of ["ou_one", "ou_two"]) {
+    h.send({ type: "prompt", id: userId, text: "hello", sender: { userId, chatType: "group", chatId: "oc_shared" } });
+    await h.until("accepted");
+  }
+  assert.deepEqual(h.prompts.map(({ message }) => message.content), ["ou_one", "ou_two"].map(userId =>
+    `[Lark sender: ${JSON.stringify({ userId, chatType: "group", chatId: "oc_shared" })}]\nhello`));
+});
+
 test("workers do not inject chat identity system prompts", async (t) => {
   const old = process.env.PI_LARK_BOT_GROUP_CHAT_ID;
   process.env.PI_LARK_BOT_GROUP_CHAT_ID = "oc_group";
@@ -191,6 +202,7 @@ test("single file-send tool routes the path through controller IPC", { timeout: 
 
 test("push tools use controller IPC and do not carry chat credentials", { timeout: 3000 }, async (t) => {
   const h = await harness(t);
+  await assert.rejects(h.tools.get("lark_push").execute("call", { text: "x".repeat(64_001) }), /过长/);
   const result = h.tools.get("lark_push").execute("call", { text: "notice" });
   const request = await h.until("request");
   assert.equal(request.action, "push"); assert.equal(request.text, "notice");

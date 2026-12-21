@@ -91,6 +91,19 @@ test("config rejects malformed secrets and unsupported brands", () => {
   assert.deepEqual(validateConfig(config), config);
 });
 
+test("v2 validates separate user and group grants without requiring new fields on old configs", () => {
+  const old = { ...config, version: 2, enabled: false, allowlist: ["ou_alice"], commands: {}, pushTarget: null };
+  assert.deepEqual(validateConfig(old), old);
+  assert.deepEqual(validateConfig({ ...old, adminId: "ou_admin", allowlist: ["ou_admin", "ou_alice"],
+    groups: ["oc_z", "oc_a", "oc_z"] }), { ...old, adminId: "ou_admin", groups: ["oc_a", "oc_z"] });
+  for (const adminId of [null, 7, "", "ou_", "oc_team", "ou_foo bar", "ou_" + "x".repeat(256)]) {
+    assert.throws(() => validateConfig({ ...old, adminId }), /adminId/);
+  }
+  for (const groups of [null, "oc_team", [7], ["oc_"], ["oc_a", "ou_admin"], ["oc_../team"], ["oc_" + "x".repeat(256)]]) {
+    assert.throws(() => validateConfig({ ...old, groups }), /groups/);
+  }
+});
+
 test("push target and allowlist files reject malformed content", () => {
   assert.throws(() => validatePushTarget({ version: 1, appId: "cli_test", chatId: "oc_team" }), /push-target.json 格式无效/);
   assert.throws(() => validatePushTarget({ version: 1, appId: "cli_test", chatId: "../escape", chatType: "group" }), /push-target.json 格式无效/);

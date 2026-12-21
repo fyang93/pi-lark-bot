@@ -1,6 +1,11 @@
 {
   "name": "pi-lark-bot",
-  "version": "0.4.0",
+  "private": true,
+  "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/norepfy/pi-lark-bot.git"
+  },
   "description": "Opt-in Feishu/Lark bot with independent per-user and per-group pi sessions in herdr",
   "type": "module",
   "license": "MIT",
@@ -12,13 +17,15 @@
   ],
   "files": [
     "src",
+    "skills",
     "README.md",
     "LICENSE"
   ],
   "pi": {
     "extensions": [
       "./src/index.ts"
-    ]
+    ],
+    "skills": ["./skills"]
   },
   "scripts": {
     "test": "tsx --test --test-concurrency=1 --test-timeout=30000 test/*.test.ts",
