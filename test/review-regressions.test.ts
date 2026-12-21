@@ -558,20 +558,19 @@ test("real Lark post parsing with special attachment filenames never lets a conf
 
 test("reading a 0600 config never chmods it again, so hot reload cannot self-trigger", async () => {
   const env = await setupProject();
-  await chmod(env.configPath, 0o600);
-  const old = new Date(Date.now() - 5_000);
-  await utimes(env.configPath, old, old);
-  const before = await stat(env.configPath);
   const config = await loadConfig(env.stateDir) as BotConfigV2;
   config.commands = { ping: { argv: commandArgv(env.log, "echo", "fixed") } };
   await writePrivateJson(env.configPath, config);
   await chmod(env.configPath, 0o600);
   const writeTime = new Date(Date.now() - 1_000);
   await utimes(env.configPath, writeTime, writeTime);
+  // utimes may round the requested time. Compare the actual file metadata across the read.
+  const beforeRead = await stat(env.configPath, { bigint: true });
   const snap = await readConfigSnapshot(env.stateDir);
   assert(snap);
-  const afterRead = await stat(env.configPath);
-  assert.equal(afterRead.mtimeMs, writeTime.getTime(), "read must not touch mtime when mode is already 0600");
+  const afterRead = await stat(env.configPath, { bigint: true });
+  assert.equal(afterRead.mtimeNs, beforeRead.mtimeNs, "read must not modify the config");
+  assert.equal(afterRead.ctimeNs, beforeRead.ctimeNs, "read must not chmod an already private config");
   const transport = new FakeTransport();
   const bot = new BotController({ config: await loadConfig(env.stateDir) as BotConfigV2, stateDir: env.stateDir,
     transport, workers: new FakeWorkers(), projectDir: env.project });
