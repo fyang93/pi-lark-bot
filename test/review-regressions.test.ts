@@ -10,7 +10,7 @@ import { BotController } from "../src/controller.ts";
 import { LarkTransport, type LarkSdk } from "../src/lark.ts";
 import {
   changeAllowlist, loadConfig, migrateConfig, readConfigSnapshot, readPrivateJson, saveCredentials,
-  setEnabledFor, setPushTargetFor, writePrivateJson,
+  setPushTargetFor, writePrivateJson,
 } from "../src/storage.ts";
 import type { BotConfigV2, BotTransport, ConversationWorker, IncomingMessage, ModelSpec, PushTarget, WorkerFactory } from "../src/types.ts";
 
@@ -57,7 +57,7 @@ function makeConfig(overrides: Partial<BotConfigV2> = {}): BotConfigV2 {
   const appId = overrides.appId ?? "cli_review";
   return {
     version: 2, brand: "feishu", domain: "feishu", appId, appSecret: SECRET,
-    enabled: true, adminId: "ou_admin", allowlist: ["ou_alice"], pushTarget: null, commands: {},
+    adminId: "ou_admin", allowlist: ["ou_alice"], pushTarget: null, commands: {},
     ...overrides,
   };
 }
@@ -197,7 +197,7 @@ test("P0-2: startup handshake re-reads config before admitting messages", async 
   try {
     const starting = disabledBot.start();
     await disabledStart;
-    await writePrivateJson(disabledEnv.configPath, { ...disabledInitial, enabled: false });
+    await writePrivateJson(disabledEnv.configPath, { ...disabledInitial, adminId: undefined });
     releaseDisabled();
     await assert.rejects(starting, /停用|取消启动/);
     assert.equal(disabledBot.status.active, false);
@@ -340,7 +340,7 @@ test("P1-2: queued commands re-check authorization and definition; changed/delet
   } finally { await revokedBot.stop(); await rm(revokedEnv.root, { recursive: true, force: true }); }
 });
 
-test("P1-3: migration and allowlist/enabled/pushTarget updates share one critical section", async () => {
+test("P1-3: migration and allowlist/pushTarget updates share one critical section", async () => {
   for (let i = 0; i < 5; i++) {
     const root = await mkdtemp(join(tmpdir(), "lark-migrate-race-"));
     try {
@@ -348,20 +348,17 @@ test("P1-3: migration and allowlist/enabled/pushTarget updates share one critica
       await mkdir(stateDir, { recursive: true, mode: 0o700 });
       await writeFile(join(stateDir, "config.json"), JSON.stringify({ version: 1, brand: "feishu", appId: "cli_review", appSecret: SECRET }) + "\n");
       await writeFile(join(stateDir, "allowlist.json"), JSON.stringify({ appId: "cli_review", users: ["ou_alice"] }) + "\n");
-      await writeFile(join(stateDir, "enabled.json"), JSON.stringify({ appId: "cli_review", enabled: false }) + "\n");
       const target: PushTarget = { version: 1, appId: "cli_review", chatId: "oc_target", chatType: "group", setBy: "ou_alice", setAt: "2026-01-01T00:00:00.000Z" };
       const migration = migrateConfig(stateDir);
       const changed = changeAllowlist(stateDir, "cli_review", (users) => { users.add("ou_bob"); });
-      const enabled = setEnabledFor(stateDir, "cli_review", true);
       const pushed = setPushTargetFor(stateDir, "cli_review", target);
-      const [migrated, result] = await Promise.all([migration, changed, enabled, pushed]);
+      const [migrated, result] = await Promise.all([migration, changed, pushed]);
       assert.equal(migrated?.version, 2);
       assert.equal(result.changed, true);
       const final = await loadConfig(stateDir) as BotConfigV2;
       assert.deepEqual(final.allowlist, ["ou_alice", "ou_bob"]);
-      assert.equal(final.enabled, true);
       assert.deepEqual(final.pushTarget, target);
-      for (const file of ["allowlist.json", "enabled.json", "push-target.json"]) {
+      for (const file of ["allowlist.json", "push-target.json"]) {
         await assert.rejects(readPrivateJson(join(stateDir, file)), /ENOENT/);
       }
     } finally { await rm(root, { recursive: true, force: true }); }
@@ -388,10 +385,9 @@ test("supplement: hot-loaded pushTarget checks appId, and same-App-ID relink pre
 
   const relinkEnv = await setupProject();
   const before = await loadConfig(relinkEnv.stateDir) as BotConfigV2;
-  const enabledBefore = { ...before, enabled: true, allowlist: ["ou_alice"], pushTarget: valid, commands: { lint: { argv: ["bun", "run", "lint"] } } };
-  await writePrivateJson(relinkEnv.configPath, enabledBefore);
+  const beforeRelink = { ...before, allowlist: ["ou_alice"], pushTarget: valid, commands: { lint: { argv: ["bun", "run", "lint"] } } };
+  await writePrivateJson(relinkEnv.configPath, beforeRelink);
   const relinked = await saveCredentials(relinkEnv.stateDir, { brand: "feishu", appId: "cli_review", appSecret: "new-secret-value" });
-  assert.equal(relinked.enabled, true);
   assert.deepEqual(relinked.allowlist, ["ou_alice"]);
   assert.deepEqual(relinked.pushTarget, valid);
   assert.deepEqual(relinked.commands, { lint: { argv: ["bun", "run", "lint"] } });
@@ -432,14 +428,13 @@ test("direct config edits are authoritative; only explicit relink resets app-own
   const env = await setupProject();
   const edited = {
     version: 2, brand: "feishu", domain: "feishu", appId: "cli_new", appSecret: "NEW-SECRET",
-    enabled: true, adminId: "ou_admin", allowlist: ["ou_alice"],
+    adminId: "ou_admin", allowlist: ["ou_alice"],
     pushTarget: { version: 1, appId: "cli_new", chatId: "oc_old", chatType: "group", setBy: "", setAt: "" },
     commands: { ping: { argv: ["echo", "fixed"] } },
   };
   await writePrivateJson(env.configPath, edited);
   const migrated = await migrateConfig(env.stateDir) as BotConfigV2;
   assert.equal(migrated.appId, "cli_new");
-  assert.equal(migrated.enabled, true);
   assert.deepEqual(migrated.allowlist, ["ou_alice"]);
   assert.equal(migrated.pushTarget?.chatId, "oc_old");
   assert.deepEqual(migrated.commands, { ping: { argv: ["echo", "fixed"] } });
@@ -464,7 +459,7 @@ test("startup snapshot applies the same config version even if the file changes 
   try {
     const starting = bot.start();
     await handshake;
-    // Same App ID, enabled, but allowlist shrinks and command changes mid-handshake.
+    // Same App ID, but allowlist shrinks and command changes mid-handshake.
     await writePrivateJson(env.configPath, { ...initial, allowlist: [], commands: { ping: { argv: commandArgv(env.log, "echo", "V2") } } });
     release();
     await starting;

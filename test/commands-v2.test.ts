@@ -45,7 +45,7 @@ function makeConfig(overrides: Partial<BotConfigV2> = {}): BotConfigV2 {
   const appId = overrides.appId ?? "cli_test";
   return {
     version: 2, brand: "feishu", domain: "feishu", appId, appSecret: SECRET,
-    enabled: true, adminId: "ou_admin", allowlist: ["ou_alice"],
+    adminId: "ou_admin", allowlist: ["ou_alice"],
     pushTarget: null, commands: {},
     ...overrides,
   };
@@ -221,7 +221,7 @@ test("configured command message IDs are deduplicated in-process and across rest
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("hot reload updates commands and enabled=false stops the listener", async () => {
+test("hot reload updates commands and admin removal stops the listener", async () => {
   const { root, project, stateDir, log } = await projectWith(makeConfig());
   const initial = await loadConfig(stateDir) as BotConfigV2;
   initial.commands = { ping: { argv: commandArgv(log, "echo", "V1") } };
@@ -242,7 +242,7 @@ test("hot reload updates commands and enabled=false stops the listener", async (
     await bot.drain();
     assert.deepEqual((await invocations(log)).map((line) => line.args), [["V1"], ["V2"]]);
 
-    await writePrivateJson(join(stateDir, "config.json"), { ...base, enabled: false, commands: { ping: { argv: commandArgv(log, "echo", "MUST-NOT-RUN") } } });
+    await writePrivateJson(join(stateDir, "config.json"), { ...base, adminId: undefined, commands: { ping: { argv: commandArgv(log, "echo", "MUST-NOT-RUN") } } });
     await new Promise((resolve) => setTimeout(resolve, 60));
     await bot.receive(msg("three", "/ping"));
     await bot.drain();
@@ -255,17 +255,17 @@ test("hot reload updates commands and enabled=false stops the listener", async (
   } finally { await bot.stop(); await rm(root, { recursive: true, force: true }); }
 });
 
-test("disabled v2 config does not start a listener; commands redact secrets and enforce timeout/output limits", async () => {
-  const { root, project, stateDir, log } = await projectWith(makeConfig({ enabled: false }));
+test("unbound v2 config does not start a listener; commands redact secrets and enforce timeout/output limits", async () => {
+  const { root, project, stateDir, log } = await projectWith(makeConfig({ adminId: undefined }));
   const idleTransport = new FakeTransport();
   const idle = new BotController({ config: await loadConfig(stateDir) as BotConfigV2, stateDir, transport: idleTransport, workers: new FakeWorkers(), projectDir: project });
-  await idle.start();
+  await assert.rejects(idle.start(), /管理员/);
   assert.equal(idle.status.active, false);
   assert.equal(idleTransport.stopped, false);
   await idle.stop();
 
   const config = await loadConfig(stateDir) as BotConfigV2;
-  config.enabled = true;
+  config.adminId = "ou_admin";
   config.commands = {
     secret: { argv: commandArgv(log, "secret", SECRET) },
     slow: { argv: commandArgv(log, "sleep", "10000") },

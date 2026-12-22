@@ -60,7 +60,7 @@ function validateAdminId(value: unknown): string | undefined {
 export function validateConfig(value: unknown): BotConfig {
   const c = value as {
     version?: unknown; brand?: unknown; domain?: unknown; appId?: unknown; appSecret?: unknown;
-    enabled?: unknown; adminId?: unknown; groups?: unknown; allowlist?: unknown; pushTarget?: unknown; commands?: unknown;
+    adminId?: unknown; groups?: unknown; allowlist?: unknown; pushTarget?: unknown; commands?: unknown;
   } | null;
   if (!c || typeof c !== "object" || Array.isArray(c) ||
     !["feishu", "lark"].includes(c.brand as string ?? "") ||
@@ -72,7 +72,6 @@ export function validateConfig(value: unknown): BotConfig {
   const domain: { domain?: "feishu" | "lark" } = c.domain === "feishu" || c.domain === "lark" ? { domain: c.domain } : {};
   if (c.version === 1) return { version: 1, brand, ...domain, appId: c.appId, appSecret: c.appSecret };
   if (c.version !== 2) throw new Error("机器人配置无效：请检查品牌、以 cli_ 开头的 App ID 和 App Secret。");
-  if (typeof c.enabled !== "boolean") throw new Error("机器人配置无效：enabled 必须为布尔值。");
   const adminId = validateAdminId(c.adminId);
   if (c.groups !== undefined && (!Array.isArray(c.groups) ||
     c.groups.some((id) => typeof id !== "string" || !/^oc_[A-Za-z0-9_-]{1,125}$/.test(id)))) {
@@ -90,7 +89,7 @@ export function validateConfig(value: unknown): BotConfig {
     version: 2, brand, ...domain, appId: c.appId, appSecret: c.appSecret,
     ...(adminId ? { adminId } : {}),
     ...(c.groups ? { groups: [...new Set(c.groups as string[])].sort() } : {}),
-    enabled: c.enabled, allowlist: [...new Set(c.allowlist as string[])].filter((id) => id !== adminId).sort(), pushTarget,
+    allowlist: [...new Set(c.allowlist as string[])].filter((id) => id !== adminId).sort(), pushTarget,
     commands: validateCommands(c.commands),
   };
 }
@@ -259,17 +258,7 @@ async function cleanupStaleTemps(stateDir: string): Promise<void> {
   } catch (error) { if (!isMissing(error)) throw error; }
 }
 
-const LEGACY_FILES = ["enabled.json", "allowlist.json", "push-target.json"];
-
-async function readLegacyEnabled(stateDir: string, appId: string): Promise<boolean> {
-  try {
-    const value = await readPrivateJson(join(stateDir, "enabled.json")) as { appId?: unknown; enabled?: unknown } | null;
-    if (!value || typeof value !== "object" || typeof value.appId !== "string" || typeof value.enabled !== "boolean") {
-      throw new Error("enabled.json 格式无效，请检查自动监听配置。");
-    }
-    return value.appId === appId && value.enabled;
-  } catch (error) { if (isMissing(error)) return false; throw error; }
-}
+const LEGACY_FILES = ["allowlist.json", "push-target.json"];
 
 async function readLegacyAllowlist(stateDir: string, appId: string): Promise<string[]> {
   try {
@@ -299,7 +288,6 @@ async function migrateLocked(stateDir: string): Promise<BotConfigV2 | undefined>
   const migrated = validateConfig({
     version: 2, brand: config.brand, ...(config.domain ? { domain: config.domain } : {}),
     appId: config.appId, appSecret: config.appSecret,
-    enabled: await readLegacyEnabled(stateDir, config.appId),
     allowlist: await readLegacyAllowlist(stateDir, config.appId),
     pushTarget: await readLegacyPushTarget(stateDir, config.appId), commands: {},
   }) as BotConfigV2;
@@ -349,7 +337,7 @@ export async function saveCredentials(stateDir: string, credentials: Pick<BotCon
     const next = validateConfig({
       ...valid, version: 2, domain: valid.domain ?? sameApp?.domain,
       adminId: sameApp?.adminId ?? adminId, groups: sameApp?.groups,
-      enabled: sameApp?.enabled ?? false, allowlist: sameApp?.allowlist ?? [],
+      allowlist: sameApp?.allowlist ?? [],
       pushTarget: sameApp?.pushTarget ?? null, commands: existing?.commands ?? {},
     }) as BotConfigV2;
     await ensureIgnore(dirname(stateDir));
@@ -410,24 +398,6 @@ export async function setPushTargetFor(stateDir: string, appId: string, target: 
     const path = join(stateDir, "push-target.json");
     if (target) await writePrivateJson(path, target);
     else await rm(path, { force: true });
-  });
-}
-
-export async function enabledForApp(stateDir: string, appId: string): Promise<boolean> {
-  const config = await readConfig(stateDir);
-  if (config?.version === 2) return config.appId === appId && config.enabled;
-  return await readLegacyEnabled(stateDir, appId);
-}
-
-export async function setEnabledFor(stateDir: string, appId: string, enabled: boolean): Promise<void> {
-  await withConfigLock(stateDir, async () => {
-    const current = await migrateLocked(stateDir);
-    if (current) {
-      if (current.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
-      await updateConfigLocked(stateDir, current, { ...current, enabled });
-      return;
-    }
-    await writePrivateJson(join(stateDir, "enabled.json"), { appId, enabled });
   });
 }
 

@@ -250,7 +250,6 @@ export class BotController {
   async start(): Promise<void> {
     if (this.active) return;
     if (this.stopping) throw new Error("Lark 控制端正在停止，请稍后重试。");
-    if (!this.options.config.enabled) return;
     if (!this.options.config.adminId) throw new Error("请先在本机扫码绑定管理员。");
     for (const [file, ids] of [["seen.json", this.seen], ["rejected.json", this.rejected]] as const) {
       ids.clear();
@@ -299,8 +298,7 @@ export class BotController {
     catch { throw new Error("机器人配置缺失或无效，已取消启动。"); }
     if (!snapshot) throw new Error("机器人配置缺失或无效，已取消启动。");
     const loaded = snapshot.config;
-    if (loaded.appId !== this.options.config.appId) throw new Error("机器人配置的 App ID 已变化，请重新执行 /lark-bot on。");
-    if (!loaded.enabled) throw new Error("机器人配置已停用，已取消启动。");
+    if (loaded.appId !== this.options.config.appId) throw new Error("机器人配置的 App ID 已变化，请检查项目配置。");
     if (!loaded.adminId) throw new Error("管理员未绑定，已取消启动。");
     this.applyConfig(loaded, snapshot.fingerprint);
   }
@@ -346,11 +344,11 @@ export class BotController {
     if (snapshot.fingerprint === this.configFingerprint) return;
     const loaded = snapshot.config;
     if (loaded.appId !== this.options.config.appId) {
-      this.stopAfterConfigFailure(new Error("机器人配置的 App ID 已变化，已停止监听；请重新执行 /lark-bot on。"));
+      this.stopAfterConfigFailure(new Error("机器人配置的 App ID 已变化，已停止监听；请检查项目配置。"));
       return;
     }
     this.applyConfig(loaded, snapshot.fingerprint);
-    if (!loaded.enabled || !loaded.adminId) {
+    if (!loaded.adminId) {
       this.active = false;
       setImmediate(() => { void this.stop().catch(this.onError); });
       return;
@@ -469,7 +467,7 @@ export class BotController {
     let notice = "";
     try {
       await updateConfig(stateDir, (current) => {
-        if (!this.active || !current.enabled || current.appId !== config.appId || current.adminId !== message.userId)
+        if (!this.active || current.appId !== config.appId || current.adminId !== message.userId)
           throw new Error("管理员或应用配置已改变。");
         switch (intent.action) {
           case "set-target":

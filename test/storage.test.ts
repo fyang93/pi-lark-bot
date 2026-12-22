@@ -92,7 +92,7 @@ test("config rejects malformed secrets and unsupported brands", () => {
 });
 
 test("v2 validates separate user and group grants without requiring new fields on old configs", () => {
-  const old = { ...config, version: 2, enabled: false, allowlist: ["ou_alice"], commands: {}, pushTarget: null };
+  const old = { ...config, version: 2, allowlist: ["ou_alice"], commands: {}, pushTarget: null };
   assert.deepEqual(validateConfig(old), old);
   assert.deepEqual(validateConfig({ ...old, adminId: "ou_admin", allowlist: ["ou_admin", "ou_alice"],
     groups: ["oc_z", "oc_a", "oc_z"] }), { ...old, adminId: "ou_admin", groups: ["oc_a", "oc_z"] });

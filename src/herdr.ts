@@ -10,7 +10,7 @@ const bin = () => process.env.HERDR_BIN_PATH || "herdr";
 
 export function requireHerdr(): void {
   if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_PANE_ID) {
-    throw new Error("请先在 herdr 中启动 Pi，再执行 /lark-bot on。");
+    throw new Error("请先在 herdr 中启动 Pi。");
   }
   try { execFileSync(bin(), ["--version"], { ...options, timeout: 5000 }); }
   catch { throw new Error("请安装 herdr，并确认可从 PATH 执行。"); }

@@ -13,7 +13,7 @@ import { acquireLock, inspectLock, prepareState, readPrivateJson, writePrivateJs
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 const linked = { version: 2, brand: "feishu", domain: "feishu", appId: "cli_test", appSecret: "secret",
-  adminId: "ou_admin", enabled: true, allowlist: [], pushTarget: null, commands: {} };
+  adminId: "ou_admin", allowlist: [], pushTarget: null, commands: {} };
 const target = { version: 1, appId: linked.appId, chatId: "oc_team", chatType: "group", setBy: linked.adminId, setAt: "" };
 
 const env = { HERDR_ENV: process.env.HERDR_ENV, HERDR_PANE_ID: process.env.HERDR_PANE_ID, HERDR_BIN_PATH: process.env.HERDR_BIN_PATH };
@@ -90,8 +90,7 @@ test("outside herdr no setup, listener, push or polling is possible", async (t) 
     const dir = await prepareState(cwd, ".pi");
     await writePrivateJson(join(dir, "config.json"), linked);
     await h.handlers.get("session_start")({ reason: "startup" }, h.ctx);
-    await run("on");
-    await run("off");
+    await run("link");
     await assert.rejects(h.tools.get("lark_push").execute("call", { text: "test" }, undefined, undefined, h.ctx), /herdr/);
     assert.deepEqual(await readPrivateJson(join(dir, "config.json")), linked);
     assert.equal(start.mock.callCount(), 0);
@@ -103,7 +102,7 @@ test("outside herdr no setup, listener, push or polling is possible", async (t) 
   }
 });
 
-test("disabled and unbound configs do not poll; on requires a verified admin even after confirmation", async (t) => {
+test("unbound configs do not poll or start a listener", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "lark-unbound-"));
   const h = harness(cwd);
   const timers = t.mock.method(globalThis, "setInterval");
@@ -112,20 +111,11 @@ test("disabled and unbound configs do not poll; on requires a verified admin eve
     const dir = await prepareState(cwd, ".pi");
     const path = join(dir, "config.json");
     const unbound = { ...linked, adminId: undefined, allowlist: ["ou_alice"] };
-    for (const config of [{ ...linked, enabled: false }, unbound]) {
-      await writePrivateJson(path, config);
-      await h.handlers.get("session_start")({ reason: "startup" }, h.ctx);
-    }
+    await writePrivateJson(path, unbound);
+    await h.handlers.get("session_start")({}, h.ctx);
     assert.equal(timers.mock.callCount(), 0);
-    const run = () => h.commands.get("lark-bot").handler("on", h.ctx);
-    await run();
     assert.match(h.messages.at(-1)!, /管理员.*lark-bot link.*扫码/);
-    await writePrivateJson(path, { ...linked, enabled: false });
-    h.ctx.ui.confirm = async () => { await writePrivateJson(path, { ...unbound, enabled: false }); return true; };
-    await run();
-    assert.match(h.messages.at(-1)!, /管理员.*lark-bot link/);
     assert.equal(start.mock.callCount(), 0);
-    assert.equal((await readPrivateJson(path) as any).enabled, false);
     assert.equal((await inspectLock(dir)).state, "none");
   } finally {
     await h.handlers.get("session_shutdown")({}, h.ctx);
@@ -142,7 +132,7 @@ async function waitForAsync(check: () => Promise<boolean>) {
   assert(await check(), "condition did not update");
 }
 
-test("linked on persists across launches; two sessions elect one listener; off stays off", async (t) => {
+test("linked projects automatically elect one listener across launches", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "lark-new-"));
   let starts = 0, stops = 0, confirmations = 0;
   const originalFetch = globalThis.fetch;
@@ -161,19 +151,15 @@ test("linked on persists across launches; two sessions elect one listener; off s
     await first.handlers.get("session_start")({ reason: "startup" }, first.ctx);
     assert.equal(starts, 0, "unlinked projects stay off");
     assert.equal(first.statuses.at(-1), undefined, "unlinked project has no Lark status");
-    await writePrivateJson(join(stateDir, "config.json"), { ...linked, domain: undefined, enabled: false, pushTarget: target });
+    await writePrivateJson(join(stateDir, "config.json"), { ...linked, domain: undefined, pushTarget: target });
     const second = next();
-    await second.handlers.get("session_start")({ reason: "startup" }, second.ctx);
-    assert.equal(starts, 0, "link alone stays off");
-    assert.equal(second.statuses.length, 0, "link alone has no Lark status");
-    await first.commands.get("lark-bot").handler("on", first.ctx);
+    await first.handlers.get("session_start")({}, first.ctx);
     assert.equal(starts, 1, first.messages.join("\n"));
-    const onConfig = await readPrivateJson(join(stateDir, "config.json")) as any;
-    assert.equal(onConfig.domain, "feishu", "on probes and persists the working region when domain is missing");
-    assert.equal(onConfig.enabled, true, "v2 config records enabled without a sidecar file");
-    assert.equal(onConfig.pushTarget?.chatId, "oc_team", "on preserves the push target inside config.json");
+    const savedConfig = await readPrivateJson(join(stateDir, "config.json")) as any;
+    assert.equal(savedConfig.domain, "feishu", "startup probes and persists the working region when domain is missing");
+    assert(!("enabled" in savedConfig));
+    assert.equal(savedConfig.pushTarget?.chatId, "oc_team", "startup preserves the push target inside config.json");
     assert.equal(first.statuses.at(-1), "🐤 Feishu");
-    assert.equal(second.statuses.length, 0, "previously disabled projects don't poll");
     await second.handlers.get("session_start")({ reason: "startup" }, second.ctx);
     assert.equal(starts, 1, "the existing owner keeps the sole listener");
     assert.equal(second.statuses.at(-1), "🐤 Feishu");
@@ -213,9 +199,8 @@ test("linked on persists across launches; two sessions elect one listener; off s
     await assert.rejects(push(second, "over limit"), /每分钟最多 20/);
     assert.equal(sent.length, 20, "all local sessions share the controller's push limit");
     await second.commands.get("lark-bot").handler("off", second.ctx);
-    assert(second.messages.at(-1)?.includes("另一个 Pi 持有项目锁"));
+    assert.match(second.messages.at(-1)!, /lark-bot link/);
     assert.equal(stops, 0, "a non-owner cannot stop the owner");
-    assert.equal((await readPrivateJson(join(stateDir, "config.json")) as any).enabled, true);
     await first.handlers.get("session_shutdown")({ reason: "quit" }, first.ctx);
     assert.equal(stops, 1);
     await assert.rejects(readPrivateJson(join(stateDir, "push-endpoint.json")), /ENOENT/);
@@ -229,18 +214,12 @@ test("linked on persists across launches; two sessions elect one listener; off s
       assert.equal(third.statuses.at(-1), "🐤 Feishu");
     } finally { Object.defineProperty(BotController.prototype, "status", status); }
     assert.equal(starts, 2, "new Pi launch restores listening");
-    assert.equal(confirmations, 1, "automatic startup does not re-prompt");
-    await third.commands.get("lark-bot").handler("off", third.ctx);
-    assert.equal(third.statuses.at(-1), undefined, "owner off clears status");
-    await waitFor(() => second.statuses.at(-1) === undefined);
-    await assert.rejects(push(second, "after off"), /未在监听/);
-    await assert.rejects(readPrivateJson(join(stateDir, "push-endpoint.json")), /ENOENT/);
-    assert.equal((await readPrivateJson(join(stateDir, "config.json")) as any).enabled, false);
+    assert.equal(confirmations, 0, "automatic startup does not re-prompt");
+    await third.handlers.get("session_shutdown")({}, third.ctx);
+    assert.equal(third.statuses.at(-1), undefined);
     const fourth = next();
     await fourth.handlers.get("session_start")({ reason: "startup" }, fourth.ctx);
-    assert.equal(starts, 2, "off disables future startup");
-    assert.equal(fourth.statuses.length, 0, "off project has no status on new session");
-    await fourth.commands.get("lark-bot").handler("on", fourth.ctx);
+    assert.equal(starts, 3);
     await second.handlers.get("session_start")({ reason: "resume" }, second.ctx);
     assert.equal(second.statuses.at(-1), "🐤 Feishu");
     await fourth.handlers.get("session_shutdown")({ reason: "new" }, fourth.ctx);
@@ -248,11 +227,6 @@ test("linked on persists across launches; two sessions elect one listener; off s
     await fifth.handlers.get("session_start")({ reason: "new" }, fifth.ctx);
     assert.equal(starts, 4, "/new also resumes after shutdown");
     await fifth.handlers.get("session_shutdown")({ reason: "quit" }, fifth.ctx);
-    await writePrivateJson(join(stateDir, "config.json"),
-      { ...linked, appId: "cli_changed", enabled: false });
-    const sixth = next();
-    await sixth.handlers.get("session_start")({ reason: "startup" }, sixth.ctx);
-    assert.equal(starts, 4, "another app cannot inherit prior on preference");
   } finally {
     globalThis.fetch = originalFetch;
     for (const h of sessions) await h.handlers.get("session_shutdown")({ reason: "quit" }, h.ctx);
@@ -281,19 +255,17 @@ test("simultaneous automatic starts publish just one listener and push endpoint"
   }
 });
 
-test("already-open peers discover later enablement and take over without session_start", { timeout: 12000 }, async (t) => {
+test("already-open peers discover later binding and take over without session_start", { timeout: 12000 }, async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "lark-late-enable-"));
   const owner = harness(cwd), peer = harness(cwd), early = harness(cwd);
-  owner.ctx.ui.confirm = async () => true;
   const starts = t.mock.method(LarkTransport.prototype, "start", async () => {});
   t.mock.method(LarkTransport.prototype, "stop", async () => {});
   const startup = (h: ReturnType<typeof harness>) => h.handlers.get("session_start")({}, h.ctx);
   try {
     await startup(early);
     const dir = await prepareState(cwd, ".pi");
-    await writePrivateJson(join(dir, "config.json"), { ...linked, enabled: false });
+    await writePrivateJson(join(dir, "config.json"), linked);
     await startup(owner); await startup(peer);
-    await owner.commands.get("lark-bot").handler("on", owner.ctx);
     assert.equal(starts.mock.callCount(), 1);
     await waitFor(() => [early, peer].every(h => h.statuses.at(-1) === "🐤 Feishu"));
     await owner.handlers.get("session_shutdown")({}, owner.ctx);
@@ -328,10 +300,10 @@ test("running Pis take over listening when the owner exits", async (t) => {
     await b.tools.get("lark_push").execute("call", { text: "after takeover" }, undefined, undefined, b.ctx);
     assert.deepEqual(sent, ["after takeover"]);
     assert(![b, c].some((h) => h.messages.some((m) => /已有正在运行或身份未确认|正在恢复控制端/.test(m))), "losing the race is silent");
-    for (const h of [b, c]) await h.commands.get("lark-bot").handler("off", h.ctx);
+    await Promise.all([b,c].map(h => h.handlers.get("session_shutdown")({}, h.ctx)));
     await waitFor(() => [b, c].every((h) => h.statuses.at(-1) === undefined));
     await new Promise((resolve) => setTimeout(resolve, 2000));
-    assert.equal(starts, 2, "off is not undone by a takeover");
+    assert.equal(starts, 2, "shutdown leaves no polling peers");
   } finally {
     await Promise.all([owner, b, c].map((h) => h.handlers.get("session_shutdown")({ reason: "quit" }, h.ctx)));
     await rm(cwd, { recursive: true, force: true });
@@ -396,8 +368,10 @@ test("QR link binds only a verified scanner, preserves the admin on relink, and 
   const cwd = await mkdtemp(join(tmpdir(), "lark-link-"));
   const h = harness(cwd);
   const dialogs: string[] = [];
+  const starts = t.mock.method(LarkTransport.prototype, "start", async () => {});
+  t.mock.method(LarkTransport.prototype, "stop", async () => {});
   h.ctx.ui.select = async () => assert.fail("QR setup must not prompt for the app type");
-  h.ctx.ui.confirm = async (title, body) => { if (!title.startsWith("Reconnect")) dialogs.push(body); return true; };
+  h.ctx.ui.confirm = async (title, body) => { if (!title.startsWith("Reconnect") && !title.startsWith("Enable remote")) dialogs.push(body); return true; };
   h.ctx.ui.custom = (async (factory: any) => new Promise<unknown>((resolve) => {
     const component = factory({ requestRender() {} }, {}, {}, (value: unknown) => { component.dispose(); resolve(value); });
     const screen = component.render(400).join("\n");
@@ -418,6 +392,15 @@ test("QR link binds only a verified scanner, preserves the admin on relink, and 
       .map((scope_name) => ({ scope_name, scope_type: "tenant", grant_status: 1 })) } });
   });
   try {
+    const confirm = h.ctx.ui.confirm;
+    h.ctx.ui.confirm = async (title) => {
+      assert.match(title, /remote code execution/);
+      return false;
+    };
+    await h.commands.get("lark-bot").handler("link", h.ctx);
+    await assert.rejects(readPrivateJson(join(cwd, ".pi/lark-bot/config.json")), /ENOENT/);
+    assert.equal(starts.mock.callCount(), 0);
+    h.ctx.ui.confirm = confirm;
     for (const phase of ["unbound", "granted", "missing", "unknown"]) {
       state = phase;
       scanner = phase === "unbound" ? undefined : phase === "granted" ? "ou_admin" : "ou_other";
@@ -433,10 +416,10 @@ test("QR link binds only a verified scanner, preserves the admin on relink, and 
       const stored = await readPrivateJson(join(cwd, ".pi/lark-bot/config.json")) as any;
       assert.equal(stored.appId, "cli_test");
       assert.equal(stored.adminId, phase === "unbound" ? undefined : "ou_admin");
-      assert.equal(stored.enabled, false);
+      assert(!("enabled" in stored));
       assert.deepEqual(stored.allowlist, []);
       if (phase === "unbound") assert.match(h.messages.at(-1)!, /管理员.*lark-bot link.*扫码/);
-      if (phase === "granted") assert.match(h.messages.at(-1)!, /lark-bot on/);
+      assert.equal(starts.mock.callCount(), ["unbound", "granted", "missing", "unknown"].indexOf(phase));
     }
   } finally {
     await h.handlers.get("session_shutdown")({}, h.ctx);
@@ -454,7 +437,7 @@ test("worker process never registers a second bot listener command", () => {
 test("untrusted project commands are rejected and unknown commands show help", async () => {
   const h = harness("/does-not-exist");
   h.ctx.isProjectTrusted = () => false;
-  await h.commands.get("lark-bot").handler("on", h.ctx);
+  await h.commands.get("lark-bot").handler("link", h.ctx);
   assert(h.messages.at(-1)?.includes("请先信任当前项目"));
   await h.commands.get("lark-bot").handler("unknown", h.ctx);
   assert(h.messages.at(-1)?.includes("/lark-bot link"));
@@ -466,9 +449,9 @@ test("local commands only inspect access and push target; no approval or target 
     const h = harness(cwd);
     const command = h.commands.get("lark-bot");
     const run = (args: string) => command.handler(args, h.ctx);
-    assert.deepEqual(command.getArgumentCompletions("").map((item: any) => item.value), ["link", "on", "off", "push", "help"]);
+    assert.deepEqual(command.getArgumentCompletions("").map((item: any) => item.value), ["link", "push", "help"]);
     const dir = await prepareState(cwd, ".pi");
-    const config = { ...linked, enabled: false, allowlist: ["ou_alice"], groups: ["oc_team"], pushTarget: target };
+    const config = { ...linked, allowlist: ["ou_alice"], groups: ["oc_team"], pushTarget: target };
     await writePrivateJson(join(dir, "config.json"), config);
     await run("");
     assert.match(h.messages.at(-1)!, /Admin: ou_admin\nAuthorized users: 1 · Groups: 1/);
@@ -496,7 +479,7 @@ test("self-stopped listener releases lock and push endpoint; repair allows resta
     const valid = linked;
     await writePrivateJson(configPath, valid);
     const h = harness(cwd); h.ctx.ui.confirm = async () => true;
-    await h.commands.get("lark-bot").handler("on", h.ctx);
+    await h.handlers.get("session_start")({}, h.ctx);
     assert.equal(starts, 1, h.messages.join("\n"));
     assert.equal((await inspectLock(stateDir)).state, "running");
     assert(await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => true));
@@ -504,29 +487,26 @@ test("self-stopped listener releases lock and push endpoint; repair allows resta
     // Invalid config (missing pushTarget) self-stops and must release lock + endpoint without persistence.
     await writePrivateJson(configPath, {
       version: 2, brand: "feishu", domain: "feishu", appId: "cli_test", appSecret: "secret",
-      adminId: "ou_admin", enabled: true, allowlist: [], commands: {},
+      adminId: "ou_admin", allowlist: [], commands: {},
     });
     await waitForAsync(async () => (await inspectLock(stateDir)).state === "none" &&
       !await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => true).catch(() => false));
-    // Off on the broken config still stops cleanly and reports the persistence failure without hanging.
-    await h.commands.get("lark-bot").handler("off", h.ctx);
-    assert(h.messages.at(-1)?.includes("stopped locally"), h.messages.at(-1));
     assert.equal((await inspectLock(stateDir)).state, "none");
     assert(await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => false).catch(() => true));
 
     // Repair and restart from this Pi.
     await writePrivateJson(configPath, valid);
-    await h.commands.get("lark-bot").handler("on", h.ctx);
+    await waitForAsync(async () => starts === 2 && (await inspectLock(stateDir)).state === "running");
     assert.equal(starts, 2, h.messages.join("\n"));
     assert.equal((await inspectLock(stateDir)).state, "running");
 
-    // Hot disable also releases everything so another Pi can take over.
-    const current = await readPrivateJson(configPath) as any;
-    await writePrivateJson(configPath, { ...current, enabled: false });
+    // Removing the admin must release the listener.
+    await writePrivateJson(configPath, { ...valid, adminId: undefined });
     await waitForAsync(async () => (await inspectLock(stateDir)).state === "none" &&
       !await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => true).catch(() => false));
     const other = harness(cwd);
-    await writePrivateJson(configPath, { ...current, enabled: true });
+    await h.handlers.get("session_shutdown")({}, h.ctx);
+    await writePrivateJson(configPath, valid);
     await other.handlers.get("session_start")({ reason: "startup" }, other.ctx);
     await waitForAsync(async () => starts === 3 && (await inspectLock(stateDir)).state === "running");
     await other.handlers.get("session_shutdown")({ reason: "quit" }, other.ctx);
@@ -536,7 +516,7 @@ test("self-stopped listener releases lock and push endpoint; repair allows resta
   }
 });
 
-test("App ID switch releases the old owner; off works even if disabling cannot be persisted, then on restarts", async (t) => {
+test("App ID change releases old owner and the new app starts automatically", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "lark-appid-stop-"));
   let starts = 0;
   t.mock.method(LarkTransport.prototype, "start", async () => { starts++; });
@@ -546,28 +526,20 @@ test("App ID switch releases the old owner; off works even if disabling cannot b
     const stateDir = await prepareState(cwd, ".pi");
     const configPath = join(stateDir, "config.json");
     const alpha = { version: 2, brand: "feishu", domain: "feishu", appId: "cli_alpha", appSecret: "secret",
-      adminId: "ou_admin", enabled: true, allowlist: ["ou_alpha"], pushTarget: null, commands: { ping: { argv: ["echo", "fixed"] } } };
+      adminId: "ou_admin", allowlist: ["ou_alpha"], pushTarget: null, commands: { ping: { argv: ["echo", "fixed"] } } };
     const beta = { ...alpha, appId: "cli_beta", adminId: "ou_beta", allowlist: [] };
     await writePrivateJson(configPath, alpha);
     const h = harness(cwd); h.ctx.ui.confirm = async () => true;
-    await h.commands.get("lark-bot").handler("on", h.ctx);
+    await h.handlers.get("session_start")({}, h.ctx);
     assert.equal(starts, 1, h.messages.join("\n"));
     assert.equal((await inspectLock(stateDir)).state, "running");
 
-    // Switch App ID and invoke off immediately; persistence may fail, but off must still release.
     await writePrivateJson(configPath, beta);
-    await h.commands.get("lark-bot").handler("off", h.ctx);
-    assert((await inspectLock(stateDir)).state === "none", "off releases the lock even when config App ID changed");
-    assert(!await readPrivateJson(join(stateDir, "push-endpoint.json")).then(() => true).catch(() => false));
-    assert(h.messages.some((message) => message.includes("stopped")), h.messages.join("\n"));
-
-    // After the App ID switch, a manual on starts cleanly with the new app and no inherited auth.
-    await h.commands.get("lark-bot").handler("on", h.ctx);
+    await waitForAsync(async () => starts === 2 && (await inspectLock(stateDir)).state === "running");
     assert.equal(starts, 2, h.messages.join("\n"));
     assert.equal((await inspectLock(stateDir)).state, "running");
     const stored = await readPrivateJson(configPath) as any;
     assert.equal(stored.appId, "cli_beta");
-    assert.equal(stored.enabled, true);
     assert.deepEqual(stored.allowlist, []);
     assert.deepEqual(stored.commands, { ping: { argv: ["echo", "fixed"] } });
 

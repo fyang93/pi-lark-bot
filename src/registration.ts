@@ -75,7 +75,7 @@ export function permissionInstructions(config: Pick<RegisteredBot, "brand" | "ap
     `https://${host}/page/scope-apply?${params}`,
     "Confirm the requested permissions and complete any required approval/publication. This link does not grant permissions automatically.",
     `Enable the bot, long-connection event im.message.receive_v1 and callback card.action.trigger in https://${host}/app/${encodeURIComponent(config.appId)}/event`,
-    "No user OAuth login is needed. Listening starts only with /lark-bot on.",
+    "No user OAuth login is needed. Listening starts automatically after binding.",
   ].join("\n");
 }
 

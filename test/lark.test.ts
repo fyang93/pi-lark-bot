@@ -133,7 +133,7 @@ const bob = { key: "@_user_2", id: { open_id: "ou_bob" } };
 
 test("real event shape: admin instructions go to storage, only authorized conversation reaches Pi", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "lark-admin-"));
-  const cfg: BotConfigV2 = { ...config, version: 2, enabled: true, adminId: "ou_owner",
+  const cfg: BotConfigV2 = { ...config, version: 2, adminId: "ou_owner",
     allowlist: [], pushTarget: null, commands: {} };
   await writePrivateJson(join(stateDir, "config.json"), cfg);
   const fake = fakeSdk();

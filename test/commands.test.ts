@@ -10,7 +10,7 @@ import type { BotConfigV2, BotTransport, IncomingMessage, ModelSpec, WorkerFacto
 async function fixture(prefix: string, allowlist: string[]) {
   const stateDir = await mkdtemp(join(tmpdir(), prefix));
   const config: BotConfigV2 = {
-    version: 2, brand: "feishu", appId: "cli_test", appSecret: "secret", enabled: true,
+    version: 2, brand: "feishu", appId: "cli_test", appSecret: "secret",
     adminId: "ou_admin", allowlist, groups: [], pushTarget: null, commands: {},
   };
   await writePrivateJson(join(stateDir, "config.json"), config);

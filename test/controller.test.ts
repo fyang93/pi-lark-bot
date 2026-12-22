@@ -14,7 +14,7 @@ const teamTarget: PushTarget = {
 async function fixture(prefix: string, overrides: Partial<BotConfigV2> = {}) {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   const config: BotConfigV2 = {
-    version: 2, brand: "feishu", appId: "cli_test", appSecret: "secret", enabled: true,
+    version: 2, brand: "feishu", appId: "cli_test", appSecret: "secret",
     adminId: "ou_admin", allowlist: ["ou_a", "ou_b", "ou_x", "ou_other", "ou_allowed"],
     groups: [], pushTarget: null, commands: {}, ...overrides,
   };
@@ -785,7 +785,7 @@ test("push reads the current target before sending and never reroutes a partial 
     };
     assert.equal((await bot.push("x".repeat(15_000))).ok, false);
     assert.deepEqual(transport.sends.map(s => s.chat), ["oc_next"]);
-    await writePrivateJson(file, { ...config, enabled: false });
+    await writePrivateJson(file, { ...config, adminId: undefined });
     assert.equal((await bot.push("disabled")).ok, false);
     assert.equal(transport.sends.length, 1);
   } finally { await bot.stop(); await rm(dir, { recursive: true, force: true }); }

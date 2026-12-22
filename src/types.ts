@@ -28,7 +28,6 @@ export interface BotConfigV2 {
   domain?: "feishu" | "lark";
   appId: string;
   appSecret: string;
-  enabled: boolean;
   adminId?: string;
   groups?: string[];
   allowlist: string[];
