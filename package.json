@@ -8,7 +8,7 @@
   },
   "description": "Opt-in Feishu/Lark bot with independent per-user and per-group pi sessions in herdr",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "keywords": [
     "pi-package",
     "lark",
