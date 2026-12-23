@@ -164,15 +164,6 @@ export default function larkBot(pi: ExtensionAPI): void {
     stopInFlight = task;
     try { await task; } finally { if (stopInFlight === task) stopInFlight = undefined; }
   }
-  // Session replacement stops this listener; linked projects can start again in the fresh runtime.
-  async function confirmReplacement(ctx: { ui: { confirm(title: string, body: string): Promise<boolean> } } | undefined) {
-    if (shuttingDown || !controller?.status.active || !ctx) return undefined;
-    const ok = await ctx.ui.confirm("Stop the Lark bot?",
-      "Replacing this pi session stops the listener, closes every worker pane and drops queued messages. Chat history is preserved; listening resumes automatically. Continue?");
-    return ok ? undefined : { cancel: true as const };
-  }
-  pi.on("session_before_switch", (event, ctx) => event.reason === "new" ? undefined : confirmReplacement(ctx));
-  pi.on("session_before_fork", (_event, ctx) => confirmReplacement(ctx));
   pi.on("session_shutdown", async (event, ctx) => {
     shuttingDown = true; setupAbort.abort(); clearInterval(statusTimer); unwatch?.();
     if (controller || peerStatus) ctx?.ui.setStatus("lark-bot", undefined);
