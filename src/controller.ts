@@ -220,6 +220,8 @@ export class BotController {
   private readonly modelCards = new Map<string, { messageId: string; key: string; ownerId?: string }>();
   private readonly controlReplies = new Map<string, Promise<void>>();
   private stopping?: Promise<void>;
+  // Only terminal WS loss needs failure replies. Never replay these IDs.
+  private undelivered?: IncomingMessage[];
   private users = new Map<string, HandoffQueue>();
   private readonly running = new Map<string, AbortController>();
   // A flood of denied messages must not evict the IDs of executed tasks.
@@ -265,7 +267,11 @@ export class BotController {
     this.startupGate = new Promise<void>((resolve) => { this.openStartupGate = resolve; });
     const openGate = () => { const open = this.openStartupGate; this.openStartupGate = undefined; open?.(); };
     try {
-      await this.options.transport.start((message) => this.receive(message));
+      await this.options.transport.start((message) => this.receive(message), () => {
+        if (!this.active) return;
+        this.undelivered = [];
+        void this.stop().catch(this.onError);
+      });
       if (!this.active || this.stopping) {
         // A non-cancellable transport may have completed its handshake after stop.
         await this.options.transport.stop();
@@ -365,7 +371,7 @@ export class BotController {
       if (this.startupGate) await this.startupGate;
       if (this.active) await this.syncConfig();
       const groupId = message.chatType === "group" ? message.chatId : undefined;
-      if (!this.active || this.seen.has(message.id) || this.rejected.has(message.id)) return;
+      if ((!this.active && !this.undelivered) || this.seen.has(message.id) || this.rejected.has(message.id)) return;
       const allowed = this.isAllowed(message.userId, groupId);
       const history = allowed ? this.seen : this.rejected;
       try {
@@ -383,7 +389,8 @@ export class BotController {
       }
       history.add(message.id);
       if (history.size > 10_000) history.delete(history.values().next().value!);
-      if (!allowed || !this.active) return;
+      if (!allowed) return;
+      if (!this.active) { this.undelivered?.push(message); return; }
       const key = conversationKey(message);
       // Management is bound to the original event, never a shared worker or model call.
       const intent = parseManagement(message);
@@ -391,15 +398,19 @@ export class BotController {
       const botCommand = parseBuiltin(message.text);
       const configuredCommand = botCommand ? undefined : matchConfiguredCommand(message, this.options.config.commands);
       const run = async () => {
-        if (!this.active) return;
-        await this.syncConfig();
-        if (!this.active || !this.isAllowed(message.userId, groupId)) return;
+        if (this.active) await this.syncConfig();
+        if (!this.active) { this.undelivered?.push(message); return; }
+        if (!this.isAllowed(message.userId, groupId)) return;
         this.chats.set(key, message.chatId);
         if (message.unsupported && !(message.unsupported === "empty_text" && message.parentMessageId)) {
           await this.options.transport.send(message.chatId, unsupportedNote(message), message.id);
           return;
         }
-        if (botCommand) { await this.executeCommand(message, key, botCommand); return; }
+        if (botCommand) {
+          try { await this.executeCommand(message, key, botCommand); }
+          catch (error) { await this.commandFailed(error, botCommand.name, message.chatId, message.id); }
+          return;
+        }
         if (configuredCommand) {
           const current = matchConfiguredCommand(message, this.options.config.commands);
           if (!current || current.name !== configuredCommand.name || JSON.stringify(current.def.argv) !== JSON.stringify(configuredCommand.def.argv)) {
@@ -435,8 +446,8 @@ export class BotController {
     return task;
   }
 
-  private isAllowed(userId: string, groupId?: string): boolean {
-    const { adminId, allowlist, groups } = this.options.config;
+  private isAllowed(userId: string, groupId?: string, config = this.options.config): boolean {
+    const { adminId, allowlist, groups } = config;
     return !!adminId && (userId === adminId || allowlist.includes(userId) || (!!groupId && !!groups?.includes(groupId)));
   }
 
@@ -505,7 +516,7 @@ export class BotController {
   // Dispatch abort immediately, in admission order. Only the reply needs
   // to wait for the worker's IPC acknowledgement (up to ten seconds).
   private async interrupt(key: string): Promise<string> {
-    const current = this.running.get(key), worker = this.channels.get(key)?.worker;
+    const current = this.running.get(key), worker = this.liveChannel(key)?.worker;
     current?.abort();
     try { await worker?.interrupt?.(); }
     catch (error) {
@@ -513,6 +524,32 @@ export class BotController {
       return "无法确认 Pi 是否已停止，请检查对应的 herdr 标签页。";
     }
     return current || worker ? "已请求 Pi 中断当前操作；已交给 Pi 的排队消息由 Pi 管理。" : "当前没有会话。";
+  }
+
+  private async commandFailed(error: unknown, name: BotCommand["name"], chatId: string, replyTo: string): Promise<void> {
+    this.onError(error);
+    // A confirmation can fail after the change was committed. Never retry a reset.
+    if (this.active) await this.options.transport.send(chatId,
+      `⚠️ /${name} 执行或回复失败，请在本机检查 Pi 会话状态。`, replyTo);
+  }
+
+  private liveChannel(key: string) {
+    const channel = this.channels.get(key);
+    if (channel?.worker.isConnected?.() !== false) return channel;
+    channel.output.close();
+    this.channels.delete(key);
+  }
+
+  private async changeSession(key: string, chatId: string, change: Promise<void>): Promise<void> {
+    try { await change; }
+    catch (error) {
+      // The pane may have closed before a history write failed. Keep the picker for retry.
+      this.liveChannel(key);
+      throw error;
+    }
+    this.channels.get(key)?.output.close();
+    this.channels.delete(key);
+    this.modelCards.delete(chatId);
   }
 
   private async executeCommand(message: IncomingMessage, key: string, value: BotCommand): Promise<void> {
@@ -524,9 +561,7 @@ export class BotController {
     if (value.name === "new") {
       if (value.arg || hasContext(message)) { this.controlReply(message, "用法：/new（请单独发送，不带参数、引用或附件。）"); return; }
       if (!workers.reset) throw new Error("当前 Pi 会话不支持重置历史。");
-      this.channels.get(key)?.output.close(); this.channels.delete(key);
-      await workers.reset(key);
-      this.modelCards.delete(message.chatId);
+      await this.changeSession(key, message.chatId, workers.reset(key));
       await transport.send(message.chatId, "已开启新的 Pi 会话。", message.id);
       return;
     }
@@ -554,10 +589,7 @@ export class BotController {
     const model = availableModels?.find(item => `${item.provider}/${item.id}` === choice);
     if (!model) return;
     if (!workers.setModel) throw new Error("当前 Pi 会话不支持切换模型。");
-    this.channels.get(key)?.output.close();
-    this.channels.delete(key);
-    await workers.setModel(key, model);
-    this.modelCards.delete(chatId);
+    await this.changeSession(key, chatId, workers.setModel(key, model));
     return model;
   }
 
@@ -576,16 +608,16 @@ export class BotController {
       if (!this.active || this.modelCards.get(chatId) !== card ||
           !this.isAllowed(operatorId, card.ownerId ? undefined : chatId)) return;
       const { transport, workers } = this.options;
-      if (action.action === "providers" || action.action === "models") {
+      try {
+        if (action.action === "set_model") {
+          const selected = await this.selectModel(card.key, chatId, action.key);
+          if (selected) await transport.updateCard?.(messageId, modelSelectedCard(selected));
+          return;
+        }
         const current = await workers.getModel?.(card.key) ?? this.options.defaultModel;
         await transport.updateCard?.(messageId, modelPickerCard(this.options.availableModels ?? [], current,
           action.action === "models" ? action.provider : undefined, action.action === "models" ? action.page : 0));
-        return;
-      }
-      if (!workers.setModel) return;
-      const selected = await this.selectModel(card.key, chatId, action.key);
-      if (!selected) return;
-      await transport.updateCard?.(messageId, modelSelectedCard(selected));
+      } catch (error) { await this.commandFailed(error, "model", chatId, messageId); }
     });
   }
 
@@ -698,9 +730,10 @@ export class BotController {
     const key = conversationKey(message), abort = new AbortController();
     this.running.set(key, abort);
     const { signal } = abort;
+    let handoffStarted = false;
 
     try {
-      if (transport.prepareMessage && (message.parentMessageId || message.resourceReferences?.length)) message = await transport.prepareMessage(message);
+      if (transport.prepareMessage && (message.parentMessageId || message.resourceReferences?.length)) message = await transport.prepareMessage(message, signal);
       signal.throwIfAborted();
       if (!this.active) return;
       if (message.unsupported === "empty_text") {
@@ -739,11 +772,13 @@ export class BotController {
         this.channels.set(key, channel);
       }
       const output = channel.output;
+      handoffStarted = true;
       await worker.run(request, (event) => {
         if (this.active) output.receive(event);
       }, signal, { userId: message.userId, chatType: message.chatType ?? "p2p", chatId: message.chatId });
       // Handoff is complete. Pi owns any model work and follow-up queue from here.
     } catch (error) {
+      if (!handoffStarted) this.undelivered?.push(message);
       if (!signal.aborted) this.onError(error);
       if (this.active && !signal.aborted) await transport.send(message.chatId,
         "❌ 消息投递失败或状态不确定，请检查 Pi 会话。为避免重复执行，未自动重试。", message.id);
@@ -773,6 +808,16 @@ export class BotController {
       await this.admission;
       await this.options.workers.close().catch(this.onError);
       await this.drain();
+      if (this.undelivered?.length) {
+        // REST remains available after WS loss. Recheck grants and avoid serial HTTP timeouts.
+        const config = (await readConfigSnapshot(this.options.stateDir).catch(this.onError))?.config;
+        if (config?.appId === this.options.config.appId) {
+          await Promise.all(this.undelivered.map(async ({ userId, chatType, chatId, id }) => {
+            if (!this.isAllowed(userId, chatType === "group" ? chatId : undefined, config)) return;
+            await this.options.transport.send(chatId, "⚠️ 机器人连接中断，这条消息未执行，请在恢复后重新发送。", id).catch(this.onError);
+          }));
+        }
+      }
       this.options.onStatus?.();
     })();
     const onStopped = this.options.onStopped;

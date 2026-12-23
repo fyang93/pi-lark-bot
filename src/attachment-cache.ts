@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, open, readdir, rename, rm, stat, utimes } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { privateDir } from "./storage.ts";
 
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
@@ -9,7 +9,8 @@ const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 export interface CachedAttachment { path: string; name: string; size: number }
 
-type Download = () => Promise<AsyncIterable<Uint8Array | string>>;
+type Source = AsyncIterable<Uint8Array | string> & { destroy?(): void };
+type Download = (signal: AbortSignal) => Promise<Source>;
 
 /** Persistent, content-addressed cache for immutable Lark message resources. */
 export class AttachmentCache {
@@ -17,17 +18,17 @@ export class AttachmentCache {
   constructor(private root: string, private maxFileBytes = MAX_ATTACHMENT_BYTES,
     private maxCacheBytes = MAX_CACHE_BYTES, private retentionMs = RETENTION_MS) {}
 
-  get(key: string, originalName: string, download: Download): Promise<CachedAttachment> {
+  get(key: string, originalName: string, download: Download, signal?: AbortSignal): Promise<CachedAttachment> {
     const digest = createHash("sha256").update(key).digest("hex");
     const existing = this.pending.get(digest);
     if (existing) return existing;
-    const task = this.load(digest, safeFilename(originalName), download);
+    const task = this.load(digest, safeFilename(originalName), download, signal);
     this.pending.set(digest, task);
     void task.then(() => this.pending.delete(digest), () => this.pending.delete(digest));
     return task;
   }
 
-  private async load(digest: string, name: string, download: Download): Promise<CachedAttachment> {
+  private async load(digest: string, name: string, download: Download, signal?: AbortSignal): Promise<CachedAttachment> {
     await privateDir(this.root);
     const dir = join(this.root, digest);
     const path = join(dir, name);
@@ -52,13 +53,12 @@ export class AttachmentCache {
     const handle = await open(temp, "wx", 0o600);
     let size = 0;
     try {
-      const source = await download();
-      for await (const value of source) {
+      await consume(download, signal, async (value) => {
         const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
         size += chunk.byteLength;
         if (size > this.maxFileBytes) throw new Error(`Referenced file exceeds ${this.maxFileBytes} bytes`);
         await handle.writeFile(chunk);
-      }
+      });
       await handle.sync();
     } catch (error) {
       await handle.close();
@@ -85,6 +85,7 @@ export class AttachmentCache {
       for (const child of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
         if (!child.isFile() || child.isSymbolicLink()) continue;
         const path = join(dir, child.name);
+        if (path !== keep && this.pending.has(entry.name)) continue;
         const info = await stat(path);
         files.push({ path, dir, size: info.size, mtimeMs: info.mtimeMs });
       }
@@ -99,8 +100,47 @@ export class AttachmentCache {
   }
 }
 
+// Destroying a stream can itself wait on a stuck iterator. Bound the wait as
+// well, and never let late headers or chunks write into a closed cache file.
+async function consume(download: Download, signal: AbortSignal | undefined,
+  write: (value: Uint8Array | string) => Promise<void>): Promise<void> {
+  signal?.throwIfAborted();
+  const idle = new AbortController();
+  const stop = signal ? AbortSignal.any([signal, idle.signal]) : idle.signal;
+  const timer = setTimeout(() => idle.abort(new Error("Attachment download stalled")), 30_000);
+  let source: Source | undefined;
+  const cancelled = new Promise<never>((_, reject) => {
+    stop.addEventListener("abort", () => reject(stop.reason), { once: true });
+  });
+  const copy = async () => {
+    source = await download(stop);
+    if (stop.aborted) { source.destroy?.(); return; }
+    timer.refresh();
+    for await (const value of source) {
+      stop.throwIfAborted();
+      timer.refresh();
+      await write(value);
+    }
+  };
+  try { await Promise.race([copy(), cancelled]); }
+  finally {
+    clearTimeout(timer);
+    if (stop.aborted) source?.destroy?.();
+  }
+}
+
 export function safeFilename(value: string): string {
   const clean = basename(value.replace(/\\/g, "/"))
-    .replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 160);
-  return clean && clean !== "." && clean !== ".." ? clean : "attachment.bin";
+    .replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  if (!clean || clean === "." || clean === "..") return "attachment.bin";
+  if (clean.length <= 160 && Buffer.byteLength(clean) <= 255) return clean;
+  const extension = extname(clean);
+  const suffix = Buffer.byteLength(extension) <= 64 ? extension : "";
+  let stem = "", bytes = Buffer.byteLength(suffix);
+  for (const char of clean.slice(0, clean.length - suffix.length)) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > 255 || stem.length + char.length + suffix.length > 160) break;
+    stem += char;
+  }
+  return stem + suffix;
 }

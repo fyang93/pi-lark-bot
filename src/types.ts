@@ -102,6 +102,7 @@ export type WorkerEvent =
 export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType">;
 
 export interface ConversationWorker {
+  isConnected?(): boolean;
   /** Resolves on Pi handoff, not completion. The sink receives chat-wide output until replaced/closed. */
   run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void>;
   /** Abort the current Pi operation without opening a new pane. */
@@ -124,14 +125,15 @@ export interface WorkerFactory {
 
 export interface BotTransport {
   readonly state?: string;
-  start(onMessage: (message: IncomingMessage) => Promise<void>): Promise<void>;
+  /** onDisconnect signals terminal connection loss after startup, not SDK reconnect attempts. */
+  start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void): Promise<void>;
   stop(): Promise<void>;
   send(chatId: string, text: string, replyTo?: string): Promise<string>;
   update(messageId: string, text: string): Promise<void>;
   /** Upload and deliver a local project file as a Feishu/Lark file message. */
   sendFile?(chatId: string, path: string, name?: string): Promise<string>;
   /** Resolve quoted resources only after sender authorization succeeds. */
-  prepareMessage?(message: IncomingMessage): Promise<IncomingMessage>;
+  prepareMessage?(message: IncomingMessage, signal?: AbortSignal): Promise<IncomingMessage>;
   sendCard?(chatId: string, card: object, replyTo?: string): Promise<string>;
   updateCard?(messageId: string, card: object): Promise<void>;
 }

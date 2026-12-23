@@ -351,9 +351,9 @@ export default function larkBot(pi: ExtensionAPI): void {
               ctx.ui.setStatus("lark-bot", controller?.status.active ? ctx.ui.theme.fg("accent", `🐤 ${brand}`) : undefined);
             },
             onStopped: () => {
-              const stopped = controller;
-              if (!stopped) return;
-              void stop(stopped).then(() => {
+              // Until the endpoint is published, run() owns cleanup (including a late servePush).
+              if (controller !== instance || !started) return;
+              void stop(instance).then(() => {
                 if (shuttingDown) return;
                 peerStatus = undefined;
                 ctx.ui.setStatus("lark-bot", undefined);
@@ -368,8 +368,9 @@ export default function larkBot(pi: ExtensionAPI): void {
           controller = instance;
           peerStatus = undefined;
           await instance.start();
-          if (shuttingDown) { await stop(); return; }
+          if (shuttingDown || !instance.status.active) { await stop(); return; }
           closePush = await servePush(stateDir, cwd, config.appId, release!.token, (text) => instance.push(text));
+          if (shuttingDown || !instance.status.active) { await stop(); return; }
           started = { cwd, appId: config.appId };
           lastAutomaticError = undefined;
         } catch (error) { await stop(); throw error; }

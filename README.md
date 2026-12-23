@@ -1,18 +1,20 @@
 # pi-lark-bot
 
-在飞书 / Lark 私聊机器人，或在群里 @机器人，让 [Pi](https://pi.dev) 在本机项目中工作。回复发回原聊天，不借用本机主 Pi 会话。
+[简体中文](README.zh.md)
 
-> **只授权给你愿意共享本机账号权限的人。** 每个聊天有独立的对话历史，但没有安全沙箱。普通授权用户也能让 Pi 运行 shell、修改项目、读取同一系统账号可访问的文件和凭据。整群授权前请确认所有成员都可信。
+Message the bot directly in Feishu / Lark, or `@mention` it in a group chat, to have [Pi](https://pi.dev) work inside your local project. Replies go back to the originating chat without hijacking your main local Pi session.
 
-## 快速开始
+> **Only authorize people you trust with your local OS account.** Each chat gets its own conversation history, but there is **no sandbox**. Any authorized user can ask Pi to run shell commands, edit files, and read files or credentials accessible to the same OS user. Verify every member before authorizing an entire group.
 
-准备 Node.js 22+、已配置模型的 Pi 和 [herdr](https://herdr.dev)。在信任的目标项目目录安装：
+## Quick start
+
+Requires Node.js 22+, Pi with a configured model, and [herdr](https://herdr.dev). Install inside a trusted target project:
 
 ```sh
 pi install --local git:github.com/norepfy/pi-lark-bot
 ```
 
-也可以改用本地源码（两种方式二选一），将下面的路径替换为实际绝对路径：
+Or install from a local checkout (choose one), replacing the path with the real absolute path:
 
 ```sh
 cd /absolute/path/to/pi-lark-bot
@@ -21,18 +23,18 @@ cd /absolute/path/to/target-project
 pi install -l /absolute/path/to/pi-lark-bot
 ```
 
-在 herdr 中从目标项目启动交互式 Pi，信任该项目；已运行的 Pi 先执行 `/reload`。在本机输入 **配置 Lark Bot** 或 `/lark-bot link`，按提示扫码绑定管理员。确认权限、事件订阅和应用发布后，已绑定管理员的可信项目会自动监听。详见[首次配置](SETUP.md)。
+Start an interactive Pi session in `herdr` from the target project and trust the project (if Pi is already running, run `/reload` first). In the local terminal, enter **配置 Lark Bot** or `/lark-bot link` and scan the QR code to bind the admin. Once permissions, event subscriptions, and app publishing are complete, trusted projects with a bound admin listen automatically. See [initial setup](SETUP.md).
 
-## 日常使用
+## Daily use
 
-- **私聊和群聊**：每位私聊用户、每个群各有一个 Pi 会话和 herdr 标签页。同群授权成员共享上下文，Pi 能区分发言者。群里始终要 @当前机器人，包括管理员和整群授权后的成员。
-- **管理权限**：只有管理员能授权或撤销个人、整群权限。用普通文本直接发，例如在群里发「@机器人 授权 @张三 使用你」，两个 @ 都要从客户端选中。整群授权只在该群有效。
-- **对话与文件**：用 `/new` 重置、`/stop` 中断、`/model` 查看或切换模型。直接发送图片或文件，或回复附件并说明处理要求；也可以让 Pi 把指定文件发回当前聊天。
-- **进度**：平台允许时，同一条回复会持续更新执行进度和生成中的正文，完成后显示最终结果。不转发模型思考或原始工具输出。在聊天专属标签页里输入本地消息会停止当前的远程转发。
-- **通知**：管理员在目标聊天发「以后把消息推送到这里」（群里先 @机器人）。每个项目只有一个主动推送目标，换目标不会改变普通回复的去向。
+- **Direct messages & groups:** Each DM user and each group gets its own Pi session and `herdr` tab. Authorized members in the same group share context while Pi distinguishes who spoke. Always `@mention` the current bot in groups—even for admins and after group-wide authorization.
+- **Permissions:** Only the admin can grant or revoke individual or group-wide access. Send plain text such as `@bot 授权 @Alice 使用你` in a group (pick both `@mentions` from the client). Group-wide authorization applies only to that group.
+- **Conversations & files:** Use `/new` to reset, `/stop` to interrupt, and `/model` to view or switch models. Send images or files directly, or reply to an attachment with instructions; you can also ask Pi to send a specific file back to the chat.
+- **Progress:** Where the platform allows, a single message updates in place with execution progress and streaming text, finishing with the final answer. Model thinking and raw tool outputs are not forwarded. Typing locally inside a chat's dedicated tab stops the current remote forwarding.
+- **Notifications:** The admin can send `以后把消息推送到这里` in the target chat (`@mention` the bot first in groups). Each project has one proactive push target; changing it does not reroute normal replies.
 
-本机 `/lark-bot` 查看连接状态，`/lark-bot push` 查看目标。如需停用，在 `pi config` 中禁用此扩展，并在该项目所有已打开的 Pi 会话执行 `/reload` 或退出。不要在不同机器或项目同时监听同一应用。凭据和聊天记录以明文保存在项目的 `.pi/lark-bot/`，不要分享或提交。
+Run `/lark-bot` locally to check connection status and `/lark-bot push` to inspect the push target. To disable, turn off the extension in `pi config` and run `/reload` (or exit) in every open Pi session for that project. Do not listen with the same app from multiple machines or projects at the same time. Credentials and chat transcripts are stored in plaintext under `.pi/lark-bot/` in the project—do not share or commit them.
 
-[授权示例、自定义命令与排查](SETUP.md#授权与推送)。自定义命令不能使用内置命令名（不区分大小写），已有重名配置请先改名。`/new` 仅在单独发送时重置历史，不接受参数、引用或附件。
+See [authorization examples, custom commands, and troubleshooting](SETUP.md#授权与推送). Custom commands must not reuse built-in command names (case-insensitive). `/new` resets history only when sent alone, with no arguments, quotes, or attachments.
 
-主动推送每次最多 64,000 个 UTF-8 字节。机器人按大小和 Markdown 表格数量拆分，单次最多发四张卡片，超出会提示截断。
+Proactive pushes are capped at 64,000 UTF-8 bytes per send. The bot splits by size and Markdown table count into at most four cards and warns if content is truncated.

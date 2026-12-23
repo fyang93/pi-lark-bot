@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { basename, resolve } from "node:path";
+import type { Readable } from "node:stream";
+import { setTimeout as sleep } from "node:timers/promises";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { CardUpdateRateLimit, type BotConfig, type BotTransport, type IncomingMessage } from "./types.ts";
 import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.ts";
@@ -48,6 +50,7 @@ export class LarkTransport implements BotTransport {
   private readonly dispatcher: InstanceType<LarkSdk["EventDispatcher"]>;
   private readonly ws: InstanceType<LarkSdk["WSClient"]>;
   private onMessage?: (message: IncomingMessage) => Promise<void>;
+  private onDisconnect?: () => void;
   private onCardAction?: (messageId: string, chatId: string, operatorId: string | undefined, value: unknown) => Promise<void>;
   private pendingStart?: PendingStart;
   private _state: LarkTransportState = "stopped";
@@ -93,9 +96,10 @@ export class LarkTransport implements BotTransport {
 
   setCardActionHandler(handler: (messageId: string, chatId: string, operatorId: string | undefined, value: unknown) => Promise<void>): void { this.onCardAction = handler; }
 
-  start(onMessage: (message: IncomingMessage) => Promise<void>): Promise<void> {
+  start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void): Promise<void> {
     if (this._state !== "stopped") return Promise.reject(new Error("Lark 连接已启动，请勿重复启动。"));
     this.onMessage = onMessage;
+    this.onDisconnect = onDisconnect;
     this._state = "starting";
     const ready = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => this.failStart("Lark 连接超时，请检查网络后重试。"), START_TIMEOUT_MS);
@@ -117,12 +121,14 @@ export class LarkTransport implements BotTransport {
   }
 
   async stop(): Promise<void> {
+    if (this._state === "stopped") return;
     if (this._state === "starting") {
       this.failStart("Lark 连接已停止。"); // also force-closes exactly once
       return;
     }
     this._state = "stopped"; // ignores late SDK callbacks and prevents reconnect resurrection
     this.onMessage = undefined;
+    this.onDisconnect = undefined;
     this.close();
   }
 
@@ -171,7 +177,8 @@ export class LarkTransport implements BotTransport {
   }
 
   /** Resolve direct and quoted resources after authorization; one failed resource never drops the text request. */
-  async prepareMessage(message: IncomingMessage): Promise<IncomingMessage> {
+  async prepareMessage(message: IncomingMessage, signal?: AbortSignal): Promise<IncomingMessage> {
+    signal?.throwIfAborted();
     if (!message.parentMessageId && !message.resourceReferences?.length) return message;
     const candidates: Array<ReferencedResource & { sourceMessageId: string }> =
       message.resourceReferences?.map((resource) => ({ ...resource, sourceMessageId: message.id })) ?? [];
@@ -180,7 +187,7 @@ export class LarkTransport implements BotTransport {
       try {
         const response = await this.request(() => this.client.im.v1.message.get({
           path: { message_id: message.parentMessageId }, params: { card_msg_content_type: "user_card_content" },
-        }));
+        }), { signal });
         const item = response?.data?.items?.find((candidate: any) => candidate?.message_id === message.parentMessageId);
         if (!item || item.chat_id !== message.chatId || typeof item.body?.content !== "string") throw new Error("Invalid quoted message");
         const content = JSON.parse(item.body.content);
@@ -188,21 +195,30 @@ export class LarkTransport implements BotTransport {
           : { text: quotedMessageText(content), resources: referencedResources(item.msg_type, content) };
         if (quoted.text) base = { ...message, quotedText: quoted.text };
         candidates.push(...quoted.resources.map((resource) => ({ ...resource, sourceMessageId: message.parentMessageId! })));
-      } catch { base = { ...message, preparationWarning: "referenced_message_unavailable" }; }
+      } catch {
+        signal?.throwIfAborted();
+        base = { ...message, preparationWarning: "referenced_message_unavailable" };
+      }
     }
     if (!this.attachmentCache || !candidates.length) return base;
     const attachments: NonNullable<IncomingMessage["attachments"]> = [];
     for (const candidate of candidates) {
+      signal?.throwIfAborted();
       const { sourceMessageId } = candidate;
       try {
-        const cached = await this.attachmentCache.get(`${this.config.appId}\0${sourceMessageId}\0${candidate.key}`, candidate.name, async () => {
-          const resource = await this.downloadResource(sourceMessageId, candidate.key, candidate.apiType);
+        const cached = await this.attachmentCache.get(`${this.config.appId}\0${sourceMessageId}\0${candidate.key}`, candidate.name, async (stop) => {
+          const resource = await this.downloadResource(sourceMessageId, candidate.key, candidate.apiType, stop);
           const length = Number(resource.headers?.["content-length"] ?? resource.headers?.["Content-Length"]);
-          if (Number.isFinite(length) && length > MAX_ATTACHMENT_BYTES) throw new Error("Referenced resource is larger than 100 MB");
-          return resource.getReadableStream() as AsyncIterable<Uint8Array | string>;
-        });
+          const stream: Readable = resource.getReadableStream();
+          if (length > MAX_ATTACHMENT_BYTES) {
+            stream.destroy();
+            throw new Error("Referenced resource is larger than 100 MB");
+          }
+          return stream;
+        }, signal);
         attachments.push({ status: "ready", type: candidate.type, ...cached, sourceMessageId });
       } catch {
+        signal?.throwIfAborted();
         attachments.push({ status: "failed", type: candidate.type, name: candidate.name, sourceMessageId, error: "download_failed" });
       }
     }
@@ -223,7 +239,7 @@ export class LarkTransport implements BotTransport {
   async updateCard(messageId: string, value: object): Promise<void> {
     await this.request(() => this.client.im.v1.message.patch({
       path: { message_id: messageId }, data: { content: JSON.stringify(value) },
-    }), "card-update");
+    }), { kind: "card-update" });
   }
 
   private ready(): void {
@@ -237,9 +253,10 @@ export class LarkTransport implements BotTransport {
     const message = "Lark 连接失败，请检查网络与应用配置。";
     if (this._state === "starting") this.failStart(message);
     else {
-      this._state = "stopped";
-      this.close();
+      const notify = this.onDisconnect;
+      void this.stop();
       this.report(message);
+      notify?.();
     }
   }
 
@@ -247,6 +264,7 @@ export class LarkTransport implements BotTransport {
     if (this._state !== "starting") return;
     this._state = "stopped";
     this.onMessage = undefined;
+    this.onDisconnect = undefined;
     const pending = this.pendingStart;
     this.pendingStart = undefined;
     if (pending) {
@@ -365,8 +383,9 @@ export class LarkTransport implements BotTransport {
     } catch (_error) { this.report("Lark message handler failed"); }
   }
 
-  private async downloadResource(messageId: string, fileKey: string, type: "file" | "image"): Promise<any> {
+  private async downloadResource(messageId: string, fileKey: string, type: "file" | "image", signal?: AbortSignal): Promise<any> {
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      signal?.throwIfAborted();
       try {
         const response = await this.client.im.v1.messageResource.get({
           path: { message_id: messageId, file_key: fileKey }, params: { type },
@@ -378,16 +397,18 @@ export class LarkTransport implements BotTransport {
     throw this.failure();
   }
 
-  private async request(operation: () => Promise<any>, kind?: "card-update"): Promise<any> {
+  private async request(operation: () => Promise<any>, { kind, signal }: { kind?: "card-update"; signal?: AbortSignal } = {}): Promise<any> {
     const limited = (code: unknown) => kind === "card-update" && [230429, 230020, 99991400].includes(Number(code));
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       let response: any;
-      try { response = await operation(); }
+      signal?.throwIfAborted();
+      try { response = signal ? await waitForSdk(operation(), signal) : await operation(); }
       catch (error) {
+        signal?.throwIfAborted();
         const http = (error as any)?.response;
         if (limited(http?.data?.code) || (kind === "card-update" && http?.status === 429)) throw new CardUpdateRateLimit();
         if (attempt === MAX_ATTEMPTS - 1) throw this.failure(undefined, error);
-        await delay(attempt);
+        await delay(attempt, signal);
         continue;
       }
       if (response?.code === 0) return response;
@@ -395,7 +416,7 @@ export class LarkTransport implements BotTransport {
       // Generated SDK methods may swallow an HTTP exception and return undefined.
       // Treat that as a transport failure rather than a non-retryable business code.
       if ((response != null && !RETRYABLE_CODES.has(response.code)) || attempt === MAX_ATTEMPTS - 1) throw this.failure(response);
-      await delay(attempt);
+      await delay(attempt, signal);
     }
     throw this.failure();
   }
@@ -474,8 +495,20 @@ function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string): Lark
   }) as LarkSdk["defaultHttpInstance"];
 }
 
-function delay(attempt: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+// Generated SDK endpoints cannot cancel an in-flight request. Ignore late results.
+async function waitForSdk<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  });
+  try { return await Promise.race([pending, cancelled]); }
+  finally { signal.removeEventListener("abort", abort); }
+}
+
+function delay(attempt: number, signal?: AbortSignal): Promise<void> {
+  return sleep(100 * (attempt + 1), undefined, { signal });
 }
 
 interface ReferencedResource {
