@@ -2,7 +2,8 @@ import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@eare
 import { join } from "node:path";
 import { realpath } from "node:fs/promises";
 import { lstatSync, watch, type FSWatcher } from "node:fs";
-import { acquireLock, inspectLock, loadConfig, loadPushTarget, prepareState, saveCredentials, updateConfig } from "./storage.ts";
+import { acquireLock, inspectLock, loadConfig, loadPushTarget, prepareState, resolveStateDir, saveCredentials, STATE_DIR_NAME, StateMigrationError, updateConfig } from "./storage.ts";
+import { botBadge } from "./types.ts";
 import type { BotController } from "./controller.ts";
 import { registerPushTools } from "./push-tools.ts";
 import { pushViaOwner, servePush } from "./push-ipc.ts";
@@ -30,22 +31,22 @@ export default function larkBot(pi: ExtensionAPI): void {
   let controller: BotController | undefined;
   let release: ((() => Promise<void>) & { token: string }) | undefined;
   let closePush: (() => Promise<void>) | undefined;
-  let started: { cwd: string; appId: string; brand: string } | undefined;
+  let started: { cwd: string; appId: string; brand: RegisteredBot["brand"] } | undefined;
   let operation = false;
   let shuttingDown = false;
   let statusTimer: NodeJS.Timeout | undefined;
   let statusCwd: string | undefined;
   let peerStatus: string | undefined;
   // Late grants can be polled. An account/policy denial requires a new link instead.
-  let missingPermissions: { appId: string; brand: string; policy?: PermissionPolicyError; recheckAt: number } | undefined;
+  let missingPermissions: { appId: string; brand: RegisteredBot["brand"]; policy?: PermissionPolicyError; recheckAt: number } | undefined;
   // An authorization problem takes priority over the local session's role.
   function refreshBadge(ctx: ExtensionContext): void {
     if (shuttingDown) return;
-    ctx.ui.setStatus("lark-bot", missingPermissions ? `🥚 ${missingPermissions.brand}`
-      : started && controller?.status.active ? `🐥 ${started.brand}` : peerStatus);
+    ctx.ui.setStatus("lark-bot", missingPermissions ? botBadge("🥚", missingPermissions.brand)
+      : started && controller?.status.active ? botBadge("🐥", started.brand) : peerStatus);
   }
   function awaitGrants(ctx: ExtensionContext, config: RegisteredBot, policy?: PermissionPolicyError): void {
-    missingPermissions = { appId: config.appId, brand: config.brand === "lark" ? "Lark" : "Feishu",
+    missingPermissions = { appId: config.appId, brand: config.brand,
       policy, recheckAt: policy ? Infinity : Date.now() + GRANT_RECHECK_MS };
     refreshBadge(ctx);
   }
@@ -93,7 +94,7 @@ export default function larkBot(pi: ExtensionAPI): void {
       let dir = cwd;
       // Install the parent watch before checking for a child, so mkdir +
       // immediate config writes cannot fall between discovery and subscription.
-      for (const name of [CONFIG_DIR_NAME, "lark-bot", "config.json"]) {
+      for (const name of [CONFIG_DIR_NAME, STATE_DIR_NAME, "config.json"]) {
         try {
           if (!lstatSync(dir).isDirectory()) break;
           const watcher = watch(dir, { persistent: false }, (_, entry) => {
@@ -171,7 +172,7 @@ export default function larkBot(pi: ExtensionAPI): void {
         // A live PID alone blocks takeover, but only a verified socket earns a status badge.
         const peer = lock.peer;
         const status = peer?.cwd === cwd && peer.appId === config.appId
-          ? `🐤 ${config.brand === "lark" ? "Lark" : "Feishu"}` : undefined;
+          ? botBadge("🐤", config.brand) : undefined;
         if (!controller && status !== peerStatus) {
           peerStatus = status;
           refreshBadge(ctx);
@@ -220,13 +221,13 @@ export default function larkBot(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui" || !ctx.isProjectTrusted() || !inHerdr() || shuttingDown) return;
     try {
       const cwd = await realpath(ctx.cwd);
-      const stateDir = join(cwd, CONFIG_DIR_NAME, "lark-bot");
+      const stateDir = await resolveStateDir(cwd, CONFIG_DIR_NAME);
       if (shuttingDown) return;
       watchConfig(ctx, cwd, stateDir);
       if (started?.cwd === cwd || (statusCwd === cwd && (missingPermissions || peerStatus))) refreshBadge(ctx);
       await restore(ctx, cwd, stateDir);
-    } catch {
-      ctx.ui.notify("无法恢复 Lark 机器人，请执行 /reload 重试。", "error");
+    } catch (error) {
+      ctx.ui.notify(error instanceof StateMigrationError ? error.message : "无法恢复 Lark 机器人，请执行 /reload 重试。", "error");
     }
   });
   // Every local Pi exposes the tool; non-owners send through the sole owner's
@@ -235,7 +236,7 @@ export default function larkBot(pi: ExtensionAPI): void {
     if (!ctx.isProjectTrusted()) return { ok: false, text: "请先信任当前项目，再使用 Lark 推送。" };
     if (!inHerdr() || shuttingDown) return { ok: false, text: "请在 herdr 中运行 Pi 后再使用 Lark 推送。" };
     const cwd = await realpath(ctx.cwd);
-    const stateDir = join(cwd, CONFIG_DIR_NAME, "lark-bot");
+    const stateDir = join(cwd, CONFIG_DIR_NAME, STATE_DIR_NAME);
     const config = await loadConfig(stateDir);
     if (config?.version !== 2 || !config.adminId)
       return { ok: false, text: "此项目的 Lark 机器人当前未在监听。" };
@@ -274,7 +275,7 @@ export default function larkBot(pi: ExtensionAPI): void {
       try {
         if (stopInFlight) await stopInFlight.catch(() => {});
         const cwd = await realpath(ctx.cwd);
-        const stateDir = join(cwd, CONFIG_DIR_NAME, "lark-bot");
+        const stateDir = command === "link" ? await prepareState(cwd, CONFIG_DIR_NAME) : await resolveStateDir(cwd, CONFIG_DIR_NAME);
         if (controller && !controller.status.active) await stop(controller).catch(() => {});
         if (!command && !automatic) {
           const config = await loadConfig(stateDir), status = controller?.status;
@@ -311,7 +312,6 @@ export default function larkBot(pi: ExtensionAPI): void {
           return;
         }
         if (command === "link") {
-          await prepareState(cwd, CONFIG_DIR_NAME);
           const owner = controller;
           let unlock = owner ? undefined : await acquireLock(stateDir);
           try {
@@ -333,7 +333,7 @@ export default function larkBot(pi: ExtensionAPI): void {
             lastAutomaticError = undefined;
             missingPermissions = undefined;
             ctx.ui.setStatus("lark-bot", undefined);
-            ctx.ui.notify("Credentials saved in project .pi/lark-bot/. Checking bot permissions…", "info");
+            ctx.ui.notify(`Credentials saved in project ${CONFIG_DIR_NAME}/${STATE_DIR_NAME}/. Checking bot permissions…`, "info");
             let permissionFailure: PermissionFailure | undefined;
             const recordFailure = (failure?: PermissionFailure) => { permissionFailure = failure; };
             const initialMissing = await missingBotPermissions(config, setupAbort.signal, recordFailure);
@@ -394,7 +394,6 @@ export default function larkBot(pi: ExtensionAPI): void {
               ? `（${error.message.slice(0, 240)}）` : "";
             ctx.ui.notify(`Lark 机器人操作失败${detail}，请检查网络、应用权限和对应的 herdr 标签页。历史已保存在本机。`, "error");
           };
-          const brand = config.brand === "lark" ? "Lark" : "Feishu";
           const transport = new LarkTransport(config, onError, undefined, join(stateDir, "attachments"), cwd);
           // Only outbound delivery uses worker IPC; management requires a sender event.
           let served: BotController | undefined;
@@ -431,7 +430,7 @@ export default function larkBot(pi: ExtensionAPI): void {
           startupFinished = true;
           closePush = await servePush(stateDir, cwd, config.appId, release!.token, (text) => instance.push(text));
           if (shuttingDown || !instance.status.active) { await stop(); return; }
-          started = { cwd, appId: config.appId, brand };
+          started = { cwd, appId: config.appId, brand: config.brand };
           refreshBadge(ctx);
           lastAutomaticError = undefined;
         } catch (error) {

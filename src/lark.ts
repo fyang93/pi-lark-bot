@@ -6,6 +6,7 @@ import type { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { PermissionPolicyError } from "./registration.ts";
+import { STATE_DIR_NAME } from "./storage.ts";
 import { CardUpdateRateLimit, type BotConfig, type BotTransport, type IncomingMessage } from "./types.ts";
 import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.ts";
 
@@ -39,7 +40,7 @@ function debugLog(event: string, value: unknown): void {
   let line = `[pi-lark-bot debug] ${event}`;
   try { line += ` ${JSON.stringify(value)}`; } catch { /* keep the event name */ }
   try { console.error(line); } catch { /* diagnostics must not affect delivery */ }
-  try { appendFileSync(`${process.cwd()}/.pi/lark-bot/debug.log`, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); }
+  try { appendFileSync(resolve(process.cwd(), ".pi", STATE_DIR_NAME, "debug.log"), `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); }
   catch { /* the workspace may not have a writable state directory */ }
 }
 

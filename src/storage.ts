@@ -156,6 +156,9 @@ export function validatePushTarget(value: unknown): PushTarget {
     setAt: typeof target.setAt === "string" ? target.setAt : "" };
 }
 
+export const STATE_DIR_NAME = "lark";
+const LEGACY_STATE_DIR = "lark-bot";
+
 async function ensureIgnore(parent: string): Promise<void> {
   await mkdir(parent, { recursive: true });
   if ((await lstat(parent)).isSymbolicLink()) throw new Error("项目配置目录不能是符号链接。");
@@ -165,11 +168,55 @@ async function ensureIgnore(parent: string): Promise<void> {
     if ((await lstat(ignore)).isSymbolicLink()) throw new Error("项目配置目录中的 .gitignore 不能是符号链接。");
     content = await readFile(ignore, "utf8");
   } catch (error) { if (!isMissing(error)) throw error; }
-  if (!content.split(/\r?\n/).includes("/lark-bot/")) {
+  const pattern = `/${STATE_DIR_NAME}/`;
+  if (!content.split(/\r?\n/).includes(pattern)) {
     const handle = await open(ignore, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o644);
-    try { await handle.writeFile(`${content && !content.endsWith("\n") ? "\n" : ""}/lark-bot/\n`); }
+    try { await handle.writeFile(`${content && !content.endsWith("\n") ? "\n" : ""}${pattern}\n`); }
     finally { await handle.close(); }
   }
+}
+
+export class StateMigrationError extends Error {}
+
+async function exists(path: string): Promise<boolean> {
+  try { await lstat(path); return true; }
+  catch (error) { if (isMissing(error)) return false; throw error; }
+}
+
+/** Move the whole private tree once, under the same lock used by old listeners.
+ * Projects without state stay untouched. Never merge two sets of credentials. */
+export async function resolveStateDir(cwd: string, configDirName: string): Promise<string> {
+  const parent = join(cwd, configDirName);
+  const legacy = join(parent, LEGACY_STATE_DIR), dir = join(parent, STATE_DIR_NAME);
+  try { await checkStateDirs(legacy); }
+  catch (error) { if (isMissing(error)) return dir; throw error; }
+  const conflict = "同时存在 lark-bot 和 lark 目录。请先备份并确认保留哪份配置，再执行 /reload。";
+  if (await exists(dir)) {
+    if (!await exists(legacy)) return dir; // A peer finished the migration.
+    throw new StateMigrationError(conflict);
+  }
+  let lock;
+  try { lock = await acquireLock(legacy); }
+  catch {
+    // Another Pi may have been moving this very directory at startup.
+    await sleep(100);
+    if (!await exists(legacy) && await exists(dir)) return dir;
+    throw new StateMigrationError("旧版 lark-bot 目录正在使用或锁状态无法确认。请先关闭旧版监听会话，再执行 /reload。");
+  }
+  let location = legacy;
+  try {
+    // A dead writer's lock moves with the tree and is reaped by withConfigLock.
+    const configLock = join(legacy, ".config.lock");
+    if (await exists(configLock) && !await lockIsStale(configLock)) {
+      throw new StateMigrationError("旧版 Lark 配置正在更新，请稍后执行 /reload。");
+    }
+    await ensureIgnore(parent);
+    if (await exists(dir)) throw new StateMigrationError(conflict);
+    await rename(legacy, dir);
+    location = dir;
+    await privateDir(dir);
+  } finally { await releaseLock(location, lock.token); }
+  return dir;
 }
 
 /** Add ignore before any credential is created; never modify global Git configuration. */
@@ -178,7 +225,7 @@ export async function prepareState(cwd: string, configDirName: string): Promise<
   await mkdir(parent, { recursive: true });
   if ((await lstat(parent)).isSymbolicLink()) throw new Error("项目配置目录不能是符号链接。");
   await ensureIgnore(parent);
-  const dir = join(parent, "lark-bot");
+  const dir = await resolveStateDir(cwd, configDirName);
   await privateDir(dir);
   return dir;
 }
@@ -491,12 +538,13 @@ export async function acquireLock(stateDir: string): Promise<(() => Promise<void
       await claim();
     } finally { await rmdir(mutex); }
   }
-  const unlock = (async () => {
-    try {
-      const record = await readPrivateJson(path) as Lock;
-      if (record.token === token) await unlink(path);
-    } catch (error) { if (!isMissing(error)) throw error; }
-  }) as (() => Promise<void>) & { token: string };
-  unlock.token = token;
-  return unlock;
+  return Object.assign(() => releaseLock(stateDir, token), { token });
+}
+
+async function releaseLock(stateDir: string, token: string): Promise<void> {
+  const path = join(stateDir, "controller.lock");
+  try {
+    const record = await readPrivateJson(path, false) as Lock;
+    if (record.token === token) await unlink(path);
+  } catch (error) { if (!isMissing(error)) throw error; }
 }

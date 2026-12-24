@@ -8,7 +8,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { privateDir, writePrivateJson } from "./storage.ts";
+import { privateDir, STATE_DIR_NAME, writePrivateJson } from "./storage.ts";
 import { MAX_PUSH_BYTES } from "./types.ts";
 import type { BotConfig, ConversationWorker, ModelSpec, Sender, WorkerEvent, WorkerFactory, WorkerRequest, WorkerResponse } from "./types.ts";
 
@@ -48,7 +48,7 @@ function sessionKey(appId: string, userId: string): string {
   return createHash("sha256").update(`${appId}\0${userId}`).digest("hex");
 }
 function sessionPath(options: HerdrWorkersOptions, userId: string): string {
-  return resolve(options.stateDir ?? join(options.cwd, ".pi", "lark-bot"), "sessions", `${sessionKey(options.appId, userId)}.jsonl`);
+  return resolve(options.stateDir ?? join(options.cwd, ".pi", STATE_DIR_NAME), "sessions", `${sessionKey(options.appId, userId)}.jsonl`);
 }
 function savedModel(path: string): ModelSpec | undefined {
   if (!existsSync(path)) return;

@@ -20,7 +20,7 @@ export interface BotConfigV1 {
   appSecret: string;
 }
 
-/** Current persisted config shape: .pi/lark-bot/config.json is the sole source of truth. */
+/** Current persisted config shape: .pi/lark/config.json is the sole source of truth. */
 export interface BotConfigV2 {
   version: 2;
   brand: "feishu" | "lark";
@@ -36,6 +36,11 @@ export interface BotConfigV2 {
 }
 
 export type BotConfig = BotConfigV1 | BotConfigV2;
+
+/** The tenant brand, not the server region, determines the footer label. */
+export function botBadge(icon: "🐥" | "🐤" | "🥚" | "🐣", brand: string | undefined): string {
+  return `${icon} ${brand === "feishu" ? "Feishu" : "Lark"}`;
+}
 
 export type IncomingAttachment =
   | { status: "ready"; type: "file" | "image" | "audio" | "video"; path: string; name: string; size: number; sourceMessageId: string }

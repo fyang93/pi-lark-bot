@@ -252,6 +252,7 @@ export async function registerBot(options: RegisterBotOptions): Promise<Register
 
   const deadline = Date.now() + expiresIn * 1000;
   const deadlineSignal = AbortSignal.timeout(Math.ceil(expiresIn * 1000));
+  let tenantBrand = brand;
   let pollInterval = interval;
   let firstPoll = true;
   while (Date.now() < deadline) {
@@ -259,6 +260,7 @@ export async function registerBot(options: RegisterBotOptions): Promise<Register
     firstPoll = false;
     const result = await request(baseUrl, { action: "poll", device_code: deviceCode }, signal, deadlineSignal);
     const info = result.user_info as Record<string, unknown> | undefined;
+    if (info?.tenant_brand === "lark" || info?.tenant_brand === "feishu") tenantBrand = info.tenant_brand;
     if (info?.tenant_brand === "lark" && baseUrl !== `https://${DOMAINS.lark}`) {
       baseUrl = `https://${DOMAINS.lark}`;
       continue;
@@ -270,7 +272,7 @@ export async function registerBot(options: RegisterBotOptions): Promise<Register
       if (deadlineSignal.aborted || Date.now() >= deadline) throw new Error("Bot registration expired");
       if (targetAppId && appId !== targetAppId) throw new Error("Bot registration returned a different app");
       const adminId = info?.open_id;
-      return { appId, appSecret, brand: info?.tenant_brand === "lark" ? "lark" : brand,
+      return { appId, appSecret, brand: tenantBrand,
         ...(isUserOpenId(adminId) ? { adminId } : {}) };
     }
     const errorCode = typeof result.error === "string" ? result.error : undefined;

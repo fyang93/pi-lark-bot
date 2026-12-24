@@ -2,7 +2,7 @@ import { createConnection, type Socket } from "node:net";
 import { randomBytes } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerPushTools } from "./push-tools.ts";
-import { MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
+import { botBadge, MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 
 const MAX_FRAME_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -111,7 +111,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   });
   pi.on("session_start", (_event, eventCtx) => {
     ctx = eventCtx;
-    ctx.ui.setStatus("lark-bot", `🐣 ${process.env.PI_LARK_BOT_BRAND === "feishu" ? "Feishu" : "Lark"}`);
+    ctx.ui.setStatus("lark-bot", botBadge("🐣", process.env.PI_LARK_BOT_BRAND));
     if (!socketPath || !runId || !token) {
       ctx.ui.notify("Lark 会话未配置本机通信连接，请重新打开会话。", "error"); ctx.shutdown(); return;
     }
