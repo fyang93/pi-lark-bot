@@ -243,25 +243,49 @@ export class LarkTransport implements BotTransport {
   /** Resolve direct and quoted resources after authorization; one failed resource never drops the text request. */
   async prepareMessage(message: IncomingMessage, signal?: AbortSignal): Promise<IncomingMessage> {
     signal?.throwIfAborted();
-    if (!message.parentMessageId && !message.resourceReferences?.length) return message;
+    if (!message.mergedForward && !message.parentMessageId && !message.resourceReferences?.length) return message;
     const candidates: Array<ReferencedResource & { sourceMessageId: string }> =
       message.resourceReferences?.map((resource) => ({ ...resource, sourceMessageId: message.id })) ?? [];
     let base = message;
-    if (message.parentMessageId) {
+    for (const sourceMessageId of [message.mergedForward ? message.id : undefined, message.parentMessageId]) {
+      if (!sourceMessageId) continue;
       try {
         const response = await this.request(() => this.client.im.v1.message.get({
-          path: { message_id: message.parentMessageId }, params: { card_msg_content_type: "user_card_content" },
+          path: { message_id: sourceMessageId }, params: { card_msg_content_type: "user_card_content" },
         }), { signal });
-        const item = response?.data?.items?.find((candidate: any) => candidate?.message_id === message.parentMessageId);
-        if (!item || item.chat_id !== message.chatId || typeof item.body?.content !== "string") throw new Error("Invalid quoted message");
-        const content = JSON.parse(item.body.content);
-        const quoted = item.msg_type === "post" ? parsePost(content)
-          : { text: quotedMessageText(content), resources: referencedResources(item.msg_type, content) };
-        if (quoted.text) base = { ...message, quotedText: quoted.text };
-        candidates.push(...quoted.resources.map((resource) => ({ ...resource, sourceMessageId: message.parentMessageId! })));
+        const items = response?.data?.items;
+        if (!Array.isArray(items)) throw new Error("Missing message items");
+        const root = items.find(item => item?.message_id === sourceMessageId);
+        const direct = message.mergedForward && sourceMessageId === message.id;
+        if ((!root && !direct) || (root && root.chat_id !== message.chatId)) throw new Error("Invalid source chat");
+        const merged = direct || root?.msg_type === "merge_forward";
+        // Feishu returns a flat list, sometimes without the container. Never fetch
+        // child IDs from the chat body. All resources belong to the outer message.
+        const parts = merged ? items.filter(item => item && item !== root)
+          .sort((a, b) => Number(a.create_time) - Number(b.create_time)) : [root];
+        const lines: string[] = [];
+        let count = 0;
+        for (const part of parts.slice(0, 100)) {
+          try {
+            if (merged && part.msg_type === "merge_forward") { lines.push("[嵌套转发，以下内容按时间展开]"); continue; }
+            const content = JSON.parse(part.body.content);
+            const parsed = part.msg_type === "post" ? parsePost(content)
+              : { text: quotedMessageText(content), resources: referencedResources(part.msg_type, content) };
+            if (parsed.text) lines.push(merged ? JSON.stringify({ sender: part.sender?.id, text: parsed.text }) : parsed.text);
+            if (merged && !parsed.text && !parsed.resources.length) lines.push("[未支持的消息：" + part.msg_type + "]");
+            for (const resource of parsed.resources) {
+              if (merged && count >= 10) { base = { ...base, preparationWarning: "referenced_message_unavailable" }; break; }
+              candidates.push({ ...resource, sourceMessageId });
+              count++;
+            }
+          } catch { if (!merged) throw new Error("Invalid quoted content"); lines.push("[无法读取此条消息]"); }
+        }
+        if (parts.length > 100) lines.push("[合并转发过长，仅展示前 100 条]");
+        if (!lines.length && !count) throw new Error("Empty quote");
+        if (lines.length) base = { ...base, quotedText: [base.quotedText, merged ? "合并转发：\n" + lines.join("\n") : lines[0]].filter(Boolean).join("\n") };
       } catch {
         signal?.throwIfAborted();
-        base = { ...message, preparationWarning: "referenced_message_unavailable" };
+        base = { ...base, preparationWarning: "referenced_message_unavailable" };
       }
     }
     if (!this.attachmentCache || !candidates.length) return base;
@@ -396,12 +420,17 @@ export class LarkTransport implements BotTransport {
     // controller answers it only after authorization, ignoring unknown senders.
     const deliver = (text: string, unsupported: NonNullable<IncomingMessage["unsupported"]>) =>
       this.dispatch(message, userId, text, { unsupported });
-    if (!["file", "image", "text", "post"].includes(message.message_type)) return deliver(`(${message.message_type})`, "message_type");
+    if (message.message_type === "merge_forward") return this.dispatch(message, userId, "", { mergedForward: true });
+    if (!["file", "image", "audio", "media", "video", "text", "post", "interactive"].includes(message.message_type)) return deliver(`(${message.message_type})`, "message_type");
     let content: unknown;
     try { content = JSON.parse(message.content); } catch { return deliver("(unparsable)", "content"); }
     let parsed: { text: string; resources: ReferencedResource[]; commandText?: string };
     try {
-      if (message.message_type === "file" || message.message_type === "image") {
+      if (message.message_type === "interactive") {
+        const quotedText = quotedMessageText(content);
+        return quotedText ? this.dispatch(message, userId, "", { quotedText }) : deliver("(interactive)", "content");
+      }
+      if (message.message_type !== "text" && message.message_type !== "post") {
         const resources = referencedResources(message.message_type, content);
         if (!resources.length) return deliver(`(${message.message_type})`, "message_type");
         // The controller resolves these only after authorization. Never use a filename as a prompt.
@@ -431,7 +460,7 @@ export class LarkTransport implements BotTransport {
   }
 
   private async dispatch(message: any, userId: string, text: string,
-    { resources = [], ...fields }: Pick<IncomingMessage, "unsupported" | "commandText" | "managementText" | "mentionedUsers"> &
+    { resources = [], ...fields }: Pick<IncomingMessage, "unsupported" | "mergedForward" | "quotedText" | "commandText" | "managementText" | "mentionedUsers"> &
       { resources?: ReferencedResource[] }): Promise<void> {
     // The SDK only hands over an event across a live connection, so what
     // matters is whether this transport was stopped, not which phase of the
@@ -440,9 +469,7 @@ export class LarkTransport implements BotTransport {
     try {
       await this.onMessage({ id: message.message_id, userId, chatId: message.chat_id, text,
         ...fields,
-        ...(resources.length ? { resourceReferences: resources.map((resource) => ({ key: resource.key, name: resource.name,
-          type: resource.type === "image" ? "image" as const : "file" as const,
-          apiType: resource.apiType === "image" ? "image" as const : "file" as const })) } : {}),
+        ...(resources.length ? { resourceReferences: resources } : {}),
         ...(typeof message.parent_id === "string" && message.parent_id ? { parentMessageId: message.parent_id } : {}),
         ...(message.chat_type === "group" ? { chatType: "group" as const, mentionedBot: true } : {}) });
     } catch (_error) { this.report("Lark message handler failed"); }
@@ -594,12 +621,7 @@ function delay(attempt: number, signal?: AbortSignal): Promise<void> {
   return sleep(100 * (attempt + 1), undefined, { signal });
 }
 
-interface ReferencedResource {
-  key: string;
-  name: string;
-  type: "file" | "image" | "audio" | "video";
-  apiType: "file" | "image";
-}
+type ReferencedResource = NonNullable<IncomingMessage["resourceReferences"]>[number];
 
 /**
  * Only direct text can carry management input. Match the original, unstripped
@@ -655,7 +677,10 @@ function parsePost(value: unknown): { text: string; resources: ReferencedResourc
     const parts: string[] = [], plainParts: string[] = [];
     for (const item of block) {
       if (!item || typeof item !== "object") continue;
-      if (typeof item.text === "string") { parts.push(item.text); plainParts.push(item.text); }
+      if (item.tag === "a" || typeof item.text === "string") {
+        const label = linkedText(typeof item.text === "string" ? item.text : "", item.href);
+        parts.push(label); plainParts.push(label);
+      }
       else if (item.tag === "img" && typeof item.image_key === "string") {
         resources.push({ key: item.image_key, name: "image.bin", type: "image", apiType: "image" }); parts.push("[图片]");
       } else if ((item.tag === "media" || item.tag === "file") && typeof item.file_key === "string") {
@@ -696,15 +721,23 @@ function referencedResources(messageType: unknown, value: unknown): ReferencedRe
   }
 }
 
+function linkedText(label: string, url: unknown): string {
+  if (typeof url !== "string" || !/^https?:\/\/\S+$/i.test(url)) return label;
+  return label && label !== url ? label + " (" + url + ")" : url;
+}
+
 function quotedMessageText(value: unknown): string | undefined {
   const text = (node: any): string[] => {
     if (Array.isArray(node)) return node.flatMap(text);
     if (!node || typeof node !== "object") return [];
-    if (typeof node.text === "string") return [node.text];
-    if (typeof node.content === "string") return [node.content];
-    return Object.entries(node)
-      .filter(([key]) => key === "elements" || key === "body" || key === "header")
-      .flatMap(([, child]) => text(child));
+    // Traverse visible fields only: never include callback values or hidden metadata.
+    const label = typeof node.text === "string" ? node.text : typeof node.content === "string" ? node.content : "";
+    const visible = Object.entries(node)
+      .filter(([key]) => ["elements", "body", "header", "title", "text", "columns", "fields", "actions"].includes(key))
+      .flatMap(([key, child]) => key === "title" && typeof child === "string" ? [child] : text(child));
+    const url = node.href ?? (node.tag === "button" ? node.url ?? node.multi_url?.url : undefined);
+    const line = linkedText(label || (url ? visible.join(" ") : ""), url);
+    return line ? [line] : visible;
   };
   const result = text(value).join("\n").trim();
   return result || undefined;

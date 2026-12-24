@@ -60,8 +60,9 @@ export interface IncomingMessage {
   mentionedUsers?: string[];
   /** The directly quoted/replied-to message, if any. */
   parentMessageId?: string;
-  /** Resources embedded in a rich post message; resolved after authorization. */
-  resourceReferences?: Array<{ key: string; name: string; type: "file" | "image"; apiType: "file" | "image" }>;
+  /** Resolve a merged forward by its own event ID only after authorization. */
+  mergedForward?: boolean;
+  resourceReferences?: Array<{ key: string; name: string; type: IncomingAttachment["type"]; apiType: "file" | "image" }>;
   /** Text of the directly quoted/replied-to message, resolved after authorization. */
   quotedText?: string;
   attachments?: IncomingAttachment[];
