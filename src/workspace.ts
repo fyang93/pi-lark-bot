@@ -40,12 +40,51 @@ async function installCli(): Promise<string> {
 
 class InvalidGrant extends WorkspaceError {}
 
-const highRisk = "此高风险操作不支持聊天确认，未执行。删除单个文件请使用 drive +delete。";
+const highRisk = "无法安全确认此高风险操作，未执行。请移除 --yes，使用明确目标与内联参数重新发起。";
+class ConfirmationRequired extends WorkspaceError {}
 
-function cliFailure(stderr: string, config: BotConfig, user: boolean, partial?: string): WorkspaceError {
+/** Display the exact operation, not a model-authored summary. Never approve mutable file inputs. */
+function operationDetails(args: string[], token: string, secret: string): string {
+  for (const arg of args) {
+    if (/(?:^|=)(?:@|-{1,2}$)|^--(?:file|input|body-file|data-file)(?:=|$)/.test(arg))
+      throw new WorkspaceError("高风险操作不支持文件或外部输入，请改用内联参数。");
+    if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(arg.replace(/[\t\r\n\u200d]/g, "")))
+      throw new WorkspaceError("高风险操作参数含不可见控制字符，无法安全展示。");
+    if (arg.includes(token) || arg.includes(secret) || /(?:password|authorization|(?:access|refresh)[_-]?token|app[_-]?secret|api[_-]?key|bearer\s)/i.test(arg))
+      throw new WorkspaceError("高风险操作参数可能含凭据，不会发送到卡片。请移除敏感信息。");
+  }
+  const details = JSON.stringify(args);
+  if (Buffer.byteLength(details) > 2400) throw new WorkspaceError("高风险操作参数过长，无法完整展示，请拆分请求。");
+  return details;
+}
+
+// The raw endpoint is a plain write in the CLI, unlike calendar +delete.
+// Only allow canonical positions and a real boolean preview, never an option value.
+function calendarDeletion(args: string[]): "preview" | "confirm" | undefined {
+  if (args[0] !== "calendar" || !args.includes("events") || !args.includes("delete")) return;
+  if (args[1] !== "events" || args[2] !== "delete") throw new WorkspaceError(highRisk);
+  let preview = false;
+  for (let i = 3; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--dry-run" && !preview) { preview = true; continue; }
+    if (flag === "--json") continue;
+    if (!/^--(?:calendar-id|event-id|need-notification|params|data|format)(?:=.+)?$/.test(flag))
+      throw new WorkspaceError(highRisk);
+    if (!flag.includes("=") && (!args[++i] || args[i].startsWith("-"))) throw new WorkspaceError(highRisk);
+  }
+  return preview ? "preview" : "confirm";
+}
+
+function cliFailure(stderr: string, config: BotConfig, user: boolean, partial?: string, code?: string | number): WorkspaceError {
   // Progress and timezone warnings can precede the final (possibly multiline) JSON envelope.
   let error;
   try { error = JSON.parse(stderr.slice(stderr.lastIndexOf("\n{") + 1)).error; } catch { /* never forward raw stderr */ }
+  if (code === 10) {
+    if (!partial?.trim() && error?.type === "confirmation" && error.subtype === "confirmation_required" &&
+        error.risk === "high-risk-write" && typeof error.action === "string" && error.action)
+      return new ConfirmationRequired(highRisk);
+    return new WorkspaceError(highRisk);
+  }
   // Partial batch results live on stdout. A progress line on stderr is not an error envelope.
   if (!error && partial) return new WorkspaceError("可能部分成功，请核对结果，勿自动重试：\n" + partial);
   if (error?.type === "confirmation_required" || error?.subtype === "confirmation_required")
@@ -83,7 +122,7 @@ function primaryAgenda(args: string[]): boolean {
 }
 
 async function execute(file: string, args: string[], config: BotConfig, token: string | undefined, user: boolean,
-  signal: AbortSignal, downloads: string) {
+  signal: AbortSignal, downloads: string, confirmed = false) {
   const home = await mkdtemp(join(tmpdir(), "pi-lark-cli-"));
   let output: string | undefined;
   try {
@@ -102,8 +141,8 @@ async function execute(file: string, args: string[], config: BotConfig, token: s
     };
     const clean = (text: string) => token ? text.replaceAll(token, "[REDACTED]").replaceAll(config.appSecret, "[REDACTED]") : text;
     try {
-      // +delete polls async tasks up to 30 times, with 58 seconds of sleep alone.
-      const timeout = args[0] === "drive" && args[1] === "+delete" && args.includes("--yes") ? 180_000 : 60_000;
+      // Drive and Wiki poll async tasks with up to 58 seconds of sleep alone.
+      const timeout = confirmed ? 180_000 : 60_000;
       const { stdout } = await exec(file, args, { env, cwd: output ?? home, signal, timeout, maxBuffer: 64_000 });
       if (output && (await readdir(output)).length) {
         const text = clean(stdout.trimEnd()) + "\n下载目录：" + output;
@@ -113,12 +152,11 @@ async function execute(file: string, args: string[], config: BotConfig, token: s
       return clean(stdout);
     } catch (error) {
       const { stdout, stderr, code, killed } = error as { stdout?: string; stderr?: string; code?: number | string; killed?: boolean };
-      if (killed && args.includes("--yes"))
-        throw new WorkspaceError("删除可能已提交，等待结果超时。请先核对文件状态，勿重复执行。");
+      if (killed && confirmed)
+        throw new WorkspaceError("操作可能已提交，等待结果超时。请先核对状态，勿重复执行。");
       if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
         throw new WorkspaceError("输出过大，请缩小查询范围（如指定 schema 的具体方法或用 --jq 过滤）；写操作请先核对结果，勿重复执行。");
-      if (code === 10) throw new WorkspaceError(highRisk);
-      throw cliFailure(stderr ?? "", config, user, stdout && !signal.aborted ? clean(stdout) : undefined);
+      throw cliFailure(stderr ?? "", config, user, stdout && !signal.aborted ? clean(stdout) : undefined, code);
     }
   } finally {
     await rm(home, { recursive: true, force: true });
@@ -144,13 +182,16 @@ export class Workspace {
 
   async run(
     config: BotConfig, transport: BotTransport, key: string, chat: string,
-    { args, userScopes: explicitScopes, senderId }: WorkspaceCommand & { senderId: string },
+    { args: input, userScopes: explicitScopes, senderId }: WorkspaceCommand & { senderId: string },
     check: () => Promise<void>, signal: AbortSignal,
   ): Promise<WorkerResponse> {
+    let submitted = false;
     try {
+      const args = [...input];
       const discovery = ["skills", "schema", "--help"].includes(args[0]) || args.includes("--help") || args.includes("-h");
       if (args.some(arg => /^--as(=|$)/.test(arg)))
         throw new WorkspaceError("请移除 --as。私聊个人数据请用 userScopes 指定最小权限，使用 schema 查询（如 calendar.events.instance_view）。");
+      const calendarDelete = !discovery && calendarDeletion(args);
       const target = !discovery && args[0] === "drive" && args[1] === "+delete" && !args.includes("--dry-run")
         ? deletionTarget(args) : undefined;
       if (!target && args.some(arg => /^--yes(=|$)/.test(arg))) throw new WorkspaceError(highRisk);
@@ -197,22 +238,43 @@ export class Workspace {
         token = grant.token;
       } else token = await transport.tenantToken?.();
       if (!token) throw new WorkspaceError("无法获得机器人凭证，请检查应用状态后重试。");
-      const run = async (argv: string[]) => {
+      const run = async (argv: string[], confirmed = false) => {
         await check();
-        const text = await execute(file, argv, config, token, user, signal, this.downloads);
+        submitted = confirmed || argv.includes("--yes");
+        const text = await execute(file, argv, config, token, user, signal, this.downloads, submitted);
         await check();
         return text;
       };
-      if (!target) return { ok: true, text: await run(args) };
+      const identity = user ? "你的个人账号" : "机器人";
+      if (!target) {
+        if (calendarDelete !== "confirm") {
+          try { return { ok: true, text: await run(args) }; }
+          catch (error) {
+            if (!(error instanceof ConfirmationRequired) || args.includes("--dry-run") || (args.includes("+delete") && args[0] === "drive"))
+              throw error;
+          }
+        }
+        await check();
+        const details = operationDetails(args, token, config.appSecret);
+        const text = await this.approvals.run(transport, {
+          chat, sender: senderId, title: "确认执行飞书高风险操作？", button: "确认执行",
+          details: `执行身份：${identity}\n完整命令参数：${details}\n可能影响多人或不可撤销，请核对所有目标。`,
+        }, signal, async () => ({
+          text: await run(calendarDelete ? args : [...args, "--yes"], true),
+          status: "命令已返回，请核对结果，勿重复提交。",
+        }));
+        return { ok: true, text };
+      }
       const title = await fileTitle(run, target);
       const label = title.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 200);
       const text = await this.approvals.run(transport, {
-        chat, sender: senderId, title: "确认删除飞书文件？", button: "确认删除",
-        details: `文件：${label}\n类型：${target.type}\nID：${target.token}\n执行身份：${user ? "你的个人账号" : "机器人"}`,
+        chat, sender: senderId, title: target.type === "folder" ? "确认删除整个文件夹及其内容？" : "确认删除飞书文件？", button: "确认删除",
+        details: `文件：${label}\n类型：${target.type}\nID：${target.token}\n执行身份：${identity}`,
       }, signal, () => deleteConfirmed(run, target, title));
       return { ok: true, text };
     } catch (error) {
       if (error instanceof InvalidGrant) this.forget(key);
+      if (submitted) return { ok: false, text: "操作可能已执行，请先核对结果，勿重复提交。" };
       return { ok: false, text: signal.aborted ? "已中断，未自动重试。" :
         error instanceof WorkspaceError ? error.message : "工作区请求失败，请检查连接、授权及账号后重试。" };
     }

@@ -141,7 +141,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   if (socketPath) pi.registerTool({
     name: "lark",
     label: "Lark Workspace",
-    description: "Lark CLI argv; discover via --help, schema or skills read. Default bot. For personal data use minimal userScopes in DM, not --as. Primary +agenda uses personal OAuth. Single-file drive +delete waits for the sender’s card confirmation.",
+    description: "Lark CLI argv; discover via --help, schema or skills read. Default bot. For personal data use minimal userScopes in DM, not --as. Primary +agenda uses personal OAuth. Omit --yes; high-risk writes await the sender’s card confirmation.",
     parameters: Type.Object({
       args: Type.Array(Type.String(), { minItems: 1 }),
       userScopes: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 12 })),

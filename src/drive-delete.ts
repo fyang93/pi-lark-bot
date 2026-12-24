@@ -3,11 +3,11 @@ import { WorkspaceError } from "./oauth.ts";
 export const deleteScopes = ["space:document:delete", "drive:drive.metadata:readonly"];
 
 interface FileTarget { token: string; type: string }
-const types = new Set(["docx", "doc", "sheet", "bitable", "file", "mindnote", "slides"]);
+const types = new Set(["docx", "doc", "sheet", "bitable", "file", "mindnote", "slides", "folder"]);
 
 /** Never append --yes to model argv. Reconstruct a single, unambiguous operation. */
 export function deletionTarget(args: string[]): FileTarget {
-  const invalid = new WorkspaceError("高风险操作仅支持单个文件：drive +delete --file-token ID --type 类型。不能删除文件夹、快捷方式或批量目标。");
+  const invalid = new WorkspaceError("高风险操作仅支持单个目标：drive +delete --file-token ID --type 类型。不能删除快捷方式或传入多个目标。");
   const flags = new Map<string, string>();
   for (let i = 2; i < args.length; i++) {
     const arg = args[i];
