@@ -23,7 +23,7 @@ cd /absolute/path/to/target-project
 pi install -l /absolute/path/to/pi-lark-bot
 ```
 
-Start an interactive Pi session in `herdr` from the target project and trust the project (if Pi is already running, run `/reload` first). In the local terminal, enter **配置 Lark Bot** or `/lark-bot link` and scan the QR code to bind the admin. Once permissions, event subscriptions, and app publishing are complete, trusted projects with a bound admin listen automatically. See [initial setup](SETUP.md).
+Start an interactive Pi session in `herdr` from the target project and trust the project (if Pi is already running, run `/reload` first). In the local terminal, enter **配置 Lark Bot** or `/lark link` and scan the QR code to bind the admin. Once permissions, event subscriptions, and app publishing are complete, trusted projects with a bound admin listen automatically. See [initial setup](SETUP.md).
 
 ## Daily use
 
@@ -33,7 +33,7 @@ Start an interactive Pi session in `herdr` from the target project and trust the
 - **Progress:** Where the platform allows, a single message updates in place with execution progress and streaming text, finishing with the final answer. Model thinking and raw tool outputs are not forwarded. Typing locally inside a chat's dedicated tab stops the current remote forwarding.
 - **Notifications:** The admin can send `以后把消息推送到这里` in the target chat (`@mention` the bot first in groups). Each project has one proactive push target; changing it does not reroute normal replies.
 
-Run `/lark-bot` locally to check connection status and `/lark-bot push` to inspect the push target. To disable, turn off the extension in `pi config` and run `/reload` (or exit) in every open Pi session for that project. Do not listen with the same app from multiple machines or projects at the same time. Credentials and chat transcripts are stored in plaintext under `.pi/lark-bot/` in the project—do not share or commit them.
+Run `/lark` locally to check connection status and `/lark push` to inspect the push target. To disable, turn off the extension in `pi config` and run `/reload` (or exit) in every open Pi session for that project. Do not listen with the same app from multiple machines or projects at the same time. Credentials and chat transcripts are stored in plaintext under `.pi/lark-bot/` in the project—do not share or commit them.
 
 See [authorization examples, custom commands, and troubleshooting](SETUP.md#授权与推送). Custom commands must not reuse built-in command names (case-insensitive). `/new` resets history only when sent alone, with no arguments, quotes, or attachments.
 

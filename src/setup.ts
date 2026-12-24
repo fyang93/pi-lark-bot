@@ -1,14 +1,15 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text, matchesKey } from "@earendil-works/pi-tui";
-import { missingBotPermissions, permissionLauncher, registerBot, type RegisteredBot } from "./registration.ts";
+import { missingBotPermissions, registerBot, type PermissionFailure, type RegisteredBot } from "./registration.ts";
 import type { BotConfig } from "./types.ts";
 import { validateConfig } from "./storage.ts";
 import { renderQrCode } from "./qr.ts";
 
 type ConnectedBot = BotConfig & { adminId?: string };
 
-/** The launcher has no completion callback. Only a fresh tenant scope check proves success. */
-export async function requestBotPermissions(ctx: ExtensionContext, config: RegisteredBot, missing: string[], signal: AbortSignal) {
+/** Verify grants independently of device authorization, using the original credentials. */
+export async function requestBotPermissions(ctx: ExtensionContext, config: RegisteredBot, missing: string[], signal: AbortSignal,
+  onRecheck?: (failure: PermissionFailure | undefined) => void) {
   if (signal.aborted) return undefined;
   return ctx.ui.custom<string[] | undefined>((tui, _theme, _keys, done) => {
     const controller = new AbortController();
@@ -28,25 +29,33 @@ export async function requestBotPermissions(ctx: ExtensionContext, config: Regis
     }
     const deadline = setTimeout(finish, 180_000);
     signal.addEventListener("abort", finish, { once: true });
-    const prompt = (scopes: string[]) => {
-      const url = permissionLauncher(config, scopes);
-      return `请应用管理员扫码确认权限，按需审批或发布：${scopes.join(", ")}\n${renderQrCode(url)}\n二维码显示不全时打开：\n${url}`;
-    };
-    let displayed = missing;
-    let text = prompt(displayed);
+    let text = "正在获取飞书 / Lark 授权二维码…";
+    void registerBot({ brand: config.brand, appId: config.appId, scopes: missing, signal: controller.signal,
+      onUrl(url, expiresIn) {
+        if (controller.signal.aborted) return;
+        text = `请应用管理员扫码确认权限，按需审批或发布：${missing.join(", ")} · 二维码有效期 ${expiresIn}s（本界面最多等待 3 分钟）\n${renderQrCode(url)}\n二维码显示不全时打开：\n${url}`;
+        tui.requestRender();
+      },
+    }).then(() => {
+      if (controller.signal.aborted) return;
+      text = "扫码流程已完成，正在核对权限。";
+      void check();
+    }).catch(() => {
+      if (controller.signal.aborted) return;
+      text = "扫码流程失败、被拒绝或已过期；仍可手动授权并复查，按 Esc 返回。";
+      tui.requestRender();
+    });
     async function check() {
       if (checking || controller.signal.aborted) return;
       clearTimeout(timer);
       checking = true;
-      const result = await missingBotPermissions(config, controller.signal);
+      let failure: PermissionFailure | undefined;
+      const result = await missingBotPermissions(config, controller.signal, value => { failure = value; });
       if (controller.signal.aborted) return;
       checking = false;
       remaining = result;
-      if (result?.length === 0) return finish();
-      if (result && result.join(",") !== displayed.join(",")) {
-        displayed = result;
-        text = prompt(displayed);
-      }
+      onRecheck?.(failure);
+      if (failure?.code === 21001 || result?.length === 0) return finish();
       timer = setTimeout(check, 5000);
       tui.requestRender();
     }

@@ -7,16 +7,18 @@ import type { BotController } from "./controller.ts";
 import { registerPushTools } from "./push-tools.ts";
 import { pushViaOwner, servePush } from "./push-ipc.ts";
 import { requireHerdr } from "./herdr.ts";
-import { missingBotPermissions, permissionInstructions, probeRegistrationDomain } from "./registration.ts";
+import { missingBotPermissions, permissionInstructions, probeRegistrationDomain, PermissionPolicyError, type PermissionFailure, type RegisteredBot } from "./registration.ts";
+
+const GRANT_RECHECK_MS = 30_000;
 
 const commands = ["link", "push", "help"];
 const help = [
-  "/lark-bot — Show project configuration, listener, sessions and push target",
-  "/lark-bot link — Connect a bot in herdr; scan the official QR code to bind its admin",
-  "/lark-bot push — Show the global push target",
+  "/lark — Show project configuration, listener, sessions and push target",
+  "/lark link — Connect a bot in herdr; scan the official QR code to bind its admin",
+  "/lark push — Show the global push target",
   "Only the admin can change access or the push target, in Feishu/Lark chat.",
 ].join("\n");
-const missingAdmin = "未绑定管理员，无法启动监听。请在本机重新执行 /lark-bot link，扫码连接此机器人并确认。";
+const missingAdmin = "未绑定管理员，无法启动监听。请在本机重新执行 /lark link，扫码连接此机器人并确认。";
 
 function inHerdr(): boolean {
   return process.env.HERDR_ENV === "1" && !!process.env.HERDR_PANE_ID;
@@ -28,18 +30,33 @@ export default function larkBot(pi: ExtensionAPI): void {
   let controller: BotController | undefined;
   let release: ((() => Promise<void>) & { token: string }) | undefined;
   let closePush: (() => Promise<void>) | undefined;
-  let started: { cwd: string; appId: string } | undefined;
+  let started: { cwd: string; appId: string; brand: string } | undefined;
   let operation = false;
   let shuttingDown = false;
   let statusTimer: NodeJS.Timeout | undefined;
   let statusCwd: string | undefined;
   let peerStatus: string | undefined;
+  // Late grants can be polled. An account/policy denial requires a new link instead.
+  let missingPermissions: { appId: string; brand: string; policy?: PermissionPolicyError; recheckAt: number } | undefined;
+  // An authorization problem takes priority over the local session's role.
+  function refreshBadge(ctx: ExtensionContext): void {
+    if (shuttingDown) return;
+    ctx.ui.setStatus("lark-bot", missingPermissions ? `🥚 ${missingPermissions.brand}`
+      : started && controller?.status.active ? `🐥 ${started.brand}` : peerStatus);
+  }
+  function awaitGrants(ctx: ExtensionContext, config: RegisteredBot, policy?: PermissionPolicyError): void {
+    missingPermissions = { appId: config.appId, brand: config.brand === "lark" ? "Lark" : "Feishu",
+      policy, recheckAt: policy ? Infinity : Date.now() + GRANT_RECHECK_MS };
+    refreshBadge(ctx);
+  }
   function stopPolling(ctx: ExtensionContext): void {
     clearInterval(statusTimer);
     statusTimer = undefined;
     statusCwd = undefined;
-    if (peerStatus) ctx.ui.setStatus("lark-bot", undefined);
-    peerStatus = undefined;
+    if (peerStatus) {
+      peerStatus = undefined;
+      refreshBadge(ctx);
+    }
   }
   // Watch directory entries (config writes are atomic renames). A peer can
   // predate even .pi/; idle projects must not create state or start a poller.
@@ -99,12 +116,22 @@ export default function larkBot(pi: ExtensionAPI): void {
   let restoring = false;
   let restoringTask: Promise<void> | undefined;
   async function restore(ctx: ExtensionContext, cwd: string, stateDir: string): Promise<void> {
-    if (restoring || operation || shuttingDown || (controller?.status.active && started?.cwd === cwd)) return;
+    if (restoring || operation || shuttingDown) return;
+    const due = missingPermissions && Date.now() >= missingPermissions.recheckAt;
+    if (!due && controller?.status.active && started?.cwd === cwd) return;
     restoring = true;
     const task = (async () => {
       if (!ctx.isProjectTrusted() || !inHerdr()) { stopPolling(ctx); return; }
-      const config = await loadConfig(stateDir).catch((error) => { stopPolling(ctx); throw error; });
+      const config = await loadConfig(stateDir).catch((error) => {
+        if (!missingPermissions) stopPolling(ctx);
+        throw error;
+      });
       if (shuttingDown || operation) return;
+      if (missingPermissions && config?.appId !== missingPermissions.appId) {
+        missingPermissions = undefined;
+        peerStatus = undefined;
+        refreshBadge(ctx);
+      }
       if (config?.version !== 2 || !config.adminId) {
         stopPolling(ctx);
         if (config?.version === 2 && !config.adminId) ctx.ui.notify(missingAdmin, "warning");
@@ -118,17 +145,36 @@ export default function larkBot(pi: ExtensionAPI): void {
         statusTimer = setInterval(() => { void restore(ctx, cwd, stateDir).catch(() => {}); }, 1500);
         statusTimer.unref();
       }
+      // After the QR dialog closes, only recheck pending grants; never reopen the dialog.
+      if (due && missingPermissions) {
+        const pending = missingPermissions;
+        let policy: PermissionPolicyError | undefined;
+        const missing = await missingBotPermissions(config, setupAbort.signal, failure => {
+          if (failure.code === 21001) policy = new PermissionPolicyError(config, failure.stage);
+        });
+        if (shuttingDown || operation || pending !== missingPermissions) return;
+        if (policy) {
+          awaitGrants(ctx, config, policy);
+          ctx.ui.notify(policy.message, "warning");
+        } else if (missing?.length === 0) {
+          missingPermissions = undefined;
+          refreshBadge(ctx);
+        } else pending.recheckAt = Date.now() + GRANT_RECHECK_MS;
+      }
+      if (controller?.status.active && started?.cwd === cwd) return;
       const lock = await inspectLock(stateDir);
       if (shuttingDown || operation || statusCwd !== cwd) return;
-      if (lock.state === "none" || lock.state === "stale") await run("", ctx, config.appId);
-      else {
+      if (lock.state === "none" || lock.state === "stale") {
+        // A denied scopes query still proves a token was issued.
+        if (missingPermissions?.policy?.stage !== "token") await run("", ctx, config.appId);
+      } else {
         // A live PID alone blocks takeover, but only a verified socket earns a status badge.
         const peer = lock.peer;
         const status = peer?.cwd === cwd && peer.appId === config.appId
           ? `🐤 ${config.brand === "lark" ? "Lark" : "Feishu"}` : undefined;
         if (!controller && status !== peerStatus) {
           peerStatus = status;
-          ctx.ui.setStatus("lark-bot", status);
+          refreshBadge(ctx);
         }
       }
     })();
@@ -166,7 +212,7 @@ export default function larkBot(pi: ExtensionAPI): void {
   }
   pi.on("session_shutdown", async (event, ctx) => {
     shuttingDown = true; setupAbort.abort(); clearInterval(statusTimer); unwatch?.();
-    if (controller || peerStatus) ctx?.ui.setStatus("lark-bot", undefined);
+    if (controller || peerStatus || missingPermissions) ctx?.ui.setStatus("lark-bot", undefined);
     await restoringTask?.catch(() => {});
     await stop();
   });
@@ -177,6 +223,7 @@ export default function larkBot(pi: ExtensionAPI): void {
       const stateDir = join(cwd, CONFIG_DIR_NAME, "lark-bot");
       if (shuttingDown) return;
       watchConfig(ctx, cwd, stateDir);
+      if (started?.cwd === cwd || (statusCwd === cwd && (missingPermissions || peerStatus))) refreshBadge(ctx);
       await restore(ctx, cwd, stateDir);
     } catch {
       ctx.ui.notify("无法恢复 Lark 机器人，请执行 /reload 重试。", "error");
@@ -204,7 +251,7 @@ export default function larkBot(pi: ExtensionAPI): void {
     await run("link", ctx);
     return { action: "handled" };
   });
-  pi.registerCommand("lark-bot", {
+  pi.registerCommand("lark", {
     description: "Project-local Feishu/Lark bot: link, push",
     getArgumentCompletions(prefix) {
       return commands.filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value }));
@@ -213,14 +260,14 @@ export default function larkBot(pi: ExtensionAPI): void {
   });
   async function run(args: string, ctx: ExtensionContext, restoreAppId?: string): Promise<void> {
       const automatic = restoreAppId !== undefined;
-      if (ctx.mode !== "tui") { ctx.ui.notify("/lark-bot 需要在交互式 Pi 终端中使用。", "error"); return; }
+      if (ctx.mode !== "tui") { ctx.ui.notify("/lark 需要在交互式 Pi 终端中使用。", "error"); return; }
       const parts = args.trim().split(/\s+/).filter(Boolean);
       const [command] = parts;
       const rest = parts.slice(1).join(" ");
       if (command === "help") { ctx.ui.notify(help, "info"); return; }
       if (command && !commands.includes(command)) { ctx.ui.notify(help, "warning"); return; }
       if (!ctx.isProjectTrusted()) { ctx.ui.notify("请先信任当前项目。", "error"); return; }
-      if (!inHerdr()) { ctx.ui.notify("请先在 herdr 中启动 Pi，再使用 /lark-bot。", "error"); return; }
+      if (!inHerdr()) { ctx.ui.notify("请先在 herdr 中启动 Pi，再使用 /lark。", "error"); return; }
       if (operation || shuttingDown) { if (!automatic) ctx.ui.notify("另一个操作尚未完成，请稍后重试。", "warning"); return; }
       operation = true;
       let afterLink: (() => Promise<void>) | undefined;
@@ -241,9 +288,11 @@ export default function larkBot(pi: ExtensionAPI): void {
             : "unverified project owner; inspect it manually before retrying";
           ctx.ui.notify([
             `Project: ${cwd}`,
-            `Credentials: ${config ? `${config.brand} / ${config.appId}` : "not connected; run /lark-bot link"}`,
+            `Credentials: ${config ? `${config.brand} / ${config.appId}` : "not connected; run /lark link"}`,
             `Listener: ${listener} · Connection: ${status?.connection ?? "stopped"}`,
-            `Admin: ${current?.adminId ?? "not bound; scan QR via /lark-bot link"}`,
+            ...(missingPermissions && missingPermissions.appId === current?.appId
+              ? [`🥚 ${missingPermissions.policy?.message ?? ("应用权限尚未就绪" + (current.adminId ? "，后台自动复查中" : ""))}`] : []),
+            `Admin: ${current?.adminId ?? "not bound; scan QR via /lark link"}`,
             `Authorized users: ${current?.allowlist.length ?? 0} · Groups: ${current?.groups?.length ?? 0} · Chats: ${status?.users ?? 0} · Pending handoffs: ${status?.queued ?? 0}`,
             `Push target: ${target ? `${target.chatType === "group" ? "group" : "direct chat"} ${target.chatId}` : "none (pushing disabled)"}`,
             ...(status?.sessions.map((session) => `${session.userId} → pane ${session.paneId ?? "starting"} · ${session.connected ? "connected" : "disconnected"}`) ?? []),
@@ -252,9 +301,9 @@ export default function larkBot(pi: ExtensionAPI): void {
           return;
         }
         if (command === "push") {
-          if (rest) { ctx.ui.notify("用法：/lark-bot push。只有管理员能在飞书或 Lark 聊天中更改或清除推送目标。", "warning"); return; }
+          if (rest) { ctx.ui.notify("用法：/lark push。只有管理员能在飞书或 Lark 聊天中更改或清除推送目标。", "warning"); return; }
           const config = await loadConfig(stateDir);
-          if (!config) throw new Error("请先执行 /lark-bot link 连接机器人。");
+          if (!config) throw new Error("请先执行 /lark link 连接机器人。");
           const current = controller?.status.pushTarget ?? await loadPushTarget(stateDir, config.appId);
           ctx.ui.notify(current
             ? `Push target: ${current.chatType === "group" ? "group" : "direct chat"} ${current.chatId}`
@@ -271,7 +320,7 @@ export default function larkBot(pi: ExtensionAPI): void {
             const config = await connectBot(ctx, setupAbort.signal);
             if (!config || shuttingDown) return;
             if (!await ctx.ui.confirm("Enable remote code execution?", "Listening starts automatically. The admin and authorized users, including members of authorized groups, can read and modify project files and run code. Group replies are visible to all members.", { signal: setupAbort.signal }) || shuttingDown) return;
-            if (owner && owner !== controller) throw new Error("监听状态已变化，请重新执行 /lark-bot link。");
+            if (owner && owner !== controller) throw new Error("监听状态已变化，请重新执行 /lark link。");
             if (controller) {
               // Keep the project lock throughout replacement so peers cannot take over.
               unlock = release;
@@ -281,18 +330,29 @@ export default function larkBot(pi: ExtensionAPI): void {
               if (shuttingDown) return;
             }
             const saved = await saveCredentials(stateDir, config);
+            lastAutomaticError = undefined;
+            missingPermissions = undefined;
+            ctx.ui.setStatus("lark-bot", undefined);
             ctx.ui.notify("Credentials saved in project .pi/lark-bot/. Checking bot permissions…", "info");
-            let missing = await missingBotPermissions(config, setupAbort.signal);
-            if (missing?.length && !shuttingDown) {
-              missing = await requestBotPermissions(ctx, config, missing, setupAbort.signal);
-            }
+            let permissionFailure: PermissionFailure | undefined;
+            const recordFailure = (failure?: PermissionFailure) => { permissionFailure = failure; };
+            const initialMissing = await missingBotPermissions(config, setupAbort.signal, recordFailure);
+            const missing = initialMissing?.length && !shuttingDown
+              ? await requestBotPermissions(ctx, config, initialMissing, setupAbort.signal, recordFailure)
+              : initialMissing;
             if (shuttingDown) return;
-            if (missing?.length === 0) {
+            if (permissionFailure?.code === 21001) {
+              const policy = new PermissionPolicyError(config, permissionFailure.stage);
+              awaitGrants(ctx, config, policy);
+              ctx.ui.notify(`连接已保存。${policy.message}`, "warning");
+            } else if (missing?.length === 0) {
               if (saved.adminId) ctx.ui.notify(`Admin: ${saved.adminId}. Required bot permissions are granted.`, "info");
             } else {
+              // A transient error during the dialog does not erase confirmed missing grants.
+              if (initialMissing?.length) awaitGrants(ctx, config);
               const title = missing ? "机器人权限尚未确认生效" : "无法确认机器人权限";
               const note = missing ? permissionInstructions(config, missing)
-                : "连接已保存。请稍后重试 /lark-bot link，或在开放平台核对机器人权限。";
+                : `连接已保存。${permissionFailure?.stage === "token" ? "获取应用访问令牌失败" : "权限查询失败"}${permissionFailure?.code !== undefined ? `（错误码 ${permissionFailure.code}）` : ""}；请检查网络、凭据及应用安装状态后重试。`;
               ctx.ui.notify(`${title}\n${note}`, "warning");
             }
             if (!saved.adminId && !shuttingDown) ctx.ui.notify(missingAdmin, "warning");
@@ -303,7 +363,7 @@ export default function larkBot(pi: ExtensionAPI): void {
           return;
         }
         const initial = await loadConfig(stateDir);
-        if (!initial) throw new Error("请先执行 /lark-bot link 连接机器人。");
+        if (!initial) throw new Error("请先执行 /lark link 连接机器人。");
         if (initial.version !== 2 || !initial.adminId) throw new Error(missingAdmin);
         if (initial.appId !== restoreAppId) throw new Error("机器人配置已变化，请稍后重试。");
         if (shuttingDown) return;
@@ -323,8 +383,11 @@ export default function larkBot(pi: ExtensionAPI): void {
           ]);
           if (shuttingDown) { await stop(); return; }
           let lastErrorAt = 0;
+          let startupFinished = false;
           const onError = (error: unknown) => {
-            if (Date.now() - lastErrorAt < 5000 || shuttingDown) return;
+            // Startup failures are reported once by the automatic retry handler below;
+            // a new transport is created on every retry, so a per-instance throttle cannot deduplicate them.
+            if (!startupFinished || Date.now() - lastErrorAt < 5000 || shuttingDown) return;
             lastErrorAt = Date.now();
             // Only our sanitized transport and herdr errors may reach the UI.
             const detail = error instanceof Error && /^(Lark (接口|连接)|herdr |无法读取 herdr)/.test(error.message)
@@ -346,17 +409,13 @@ export default function larkBot(pi: ExtensionAPI): void {
             availableModels: ctx.modelRegistry.getAvailable().map((model) => ({ provider: model.provider, id: model.id })),
             onError,
             onNotice: (text) => { if (!shuttingDown) ctx.ui.notify(text, "info"); },
-            onStatus: () => {
-              if (shuttingDown) return;
-              ctx.ui.setStatus("lark-bot", controller?.status.active ? ctx.ui.theme.fg("accent", `🐤 ${brand}`) : undefined);
-            },
             onStopped: () => {
               // Until the endpoint is published, run() owns cleanup (including a late servePush).
               if (controller !== instance || !started) return;
               void stop(instance).then(() => {
                 if (shuttingDown) return;
                 peerStatus = undefined;
-                ctx.ui.setStatus("lark-bot", undefined);
+                refreshBadge(ctx);
                 ctx.ui.notify("Lark 监听已停止；本地锁与推送端点已释放，修复配置后将自动重试。", "warning");
               }).catch((error) => {
                 if (!shuttingDown) ctx.ui.notify(`Lark 监听已停止，但清理本地资源失败：${error instanceof Error ? error.message : "unknown error"}`, "error");
@@ -369,11 +428,17 @@ export default function larkBot(pi: ExtensionAPI): void {
           peerStatus = undefined;
           await instance.start();
           if (shuttingDown || !instance.status.active) { await stop(); return; }
+          startupFinished = true;
           closePush = await servePush(stateDir, cwd, config.appId, release!.token, (text) => instance.push(text));
           if (shuttingDown || !instance.status.active) { await stop(); return; }
-          started = { cwd, appId: config.appId };
+          started = { cwd, appId: config.appId, brand };
+          refreshBadge(ctx);
           lastAutomaticError = undefined;
-        } catch (error) { await stop(); throw error; }
+        } catch (error) {
+          if (!shuttingDown && error instanceof PermissionPolicyError) awaitGrants(ctx, initial, error);
+          await stop();
+          throw error;
+        }
       } catch (error) {
         const text = error instanceof Error ? error.message : "Lark 机器人操作失败，请检查配置后重试。";
         // Automatic takeovers retry every poll: another Pi winning the lock is

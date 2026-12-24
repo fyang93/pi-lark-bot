@@ -15,6 +15,9 @@ export interface RegisterBotOptions {
   brand: RegistrationBrand;
   /** Let the official confirmation page select an existing app after scanning. */
   allowExistingApp?: boolean;
+  /** Target an existing app and request only these tenant scopes. */
+  appId?: string;
+  scopes?: string[];
   signal: AbortSignal;
   onUrl: (url: string, expiresIn: number) => void;
 }
@@ -79,14 +82,35 @@ export function permissionInstructions(config: Pick<RegisteredBot, "brand" | "ap
   ].join("\n");
 }
 
+export interface PermissionFailure { stage: "token" | "scopes"; code?: number }
+
+/** No SDK response or credentials may reach the terminal. */
+export class PermissionPolicyError extends Error {
+  readonly stage: PermissionFailure["stage"];
+  constructor(config: Pick<RegisteredBot, "brand" | "appId">, stage: PermissionFailure["stage"]) {
+    const url = `https://${OPEN_DOMAINS[config.brand]}/app/${encodeURIComponent(config.appId)}`;
+    const action = stage === "token" ? "获取应用访问令牌" : "查询应用权限";
+    const accountHint = config.brand === "feishu" && stage === "token"
+      ? "若使用豆包账号登录，请切换到所属组织的飞书账号。" : "请核对登录账号和所属组织。";
+    super(`${action}失败（21001），可能与账号或访问策略有关，已暂停自动重试。\n${accountHint}确认后执行 /lark link 重新扫码。\n请应用管理员打开 ${url} 检查应用状态和安全设置；若仍失败，请联系管理员或官方支持并提供错误码 21001 和 App ID，无需提供 App Secret。`);
+    this.stage = stage;
+  }
+}
+
 /** Read only: undefined means the check failed, never that permissions are granted. */
-export async function missingBotPermissions(config: RegisteredBot, signal: AbortSignal): Promise<string[] | undefined> {
+export async function missingBotPermissions(config: RegisteredBot, signal: AbortSignal,
+  onFailure?: (failure: PermissionFailure) => void): Promise<string[] | undefined> {
   const host = config.brand === "lark" ? "open.larksuite.com" : "open.feishu.cn";
   const combined = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
+  let stage: "token" | "scopes" = "token";
+  let code: number | undefined;
   const get = async (path: string, init: RequestInit) => {
     const response = await fetch(`https://${host}/open-apis/${path}`, { ...init, signal: combined });
     const body = await response.json();
-    if (!response.ok || body?.code !== 0) throw new Error("Permission check failed");
+    if (!response.ok || body?.code !== 0) {
+      if (Number.isSafeInteger(body?.code) && body.code > 0) code = body.code;
+      throw new Error("Permission check failed");
+    }
     return body;
   };
   try {
@@ -94,19 +118,26 @@ export async function missingBotPermissions(config: RegisteredBot, signal: Abort
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ app_id: config.appId, app_secret: config.appSecret }),
     });
-    if (typeof auth.tenant_access_token !== "string" || !auth.tenant_access_token) return undefined;
+    if (typeof auth.tenant_access_token !== "string" || !auth.tenant_access_token) throw new Error("Invalid token response");
+    stage = "scopes";
     const result = await get("application/v6/scopes", {
       headers: { authorization: `Bearer ${auth.tenant_access_token}` },
     });
     const scopes: unknown = result.data?.scopes;
-    if (!Array.isArray(scopes) || scopes.some((scope) => !scope || typeof scope.scope_name !== "string" ||
-      !Number.isInteger(scope.grant_status) || !["tenant", "user"].includes(scope.scope_type))) return undefined;
-    const granted = new Set(scopes.filter((scope) => scope.scope_type === "tenant" && scope.grant_status === 1)
+    if (!Array.isArray(scopes) || scopes.some((scope) => !scope || typeof scope !== "object" || Array.isArray(scope) ||
+      typeof scope.scope_name !== "string" || !scope.scope_name.trim() || !Number.isInteger(scope.grant_status) ||
+      (scope.scope_type !== undefined && !["tenant", "user"].includes(scope.scope_type)))) throw new Error("Invalid scope response");
+    // The official tenant-token response may omit scope_type; explicit user grants do not count.
+    const granted = new Set(scopes.filter((scope) => scope.scope_type !== "user" && scope.grant_status === 1)
       .map((scope) => scope.scope_name));
     // Feishu accepts either scope for im.images.create and im.files.create.
     if (granted.has("im:resource")) granted.add("im:resource:upload");
     return addons.scopes.tenant.filter((scope) => !granted.has(scope));
-  } catch { return undefined; } // Never expose token responses, credentials or SDK errors.
+  } catch {
+    // Report only a fixed stage and numeric business code, never SDK or response text.
+    if (!signal.aborted) onFailure?.({ stage, ...(code !== undefined ? { code } : {}) });
+    return undefined;
+  }
 }
 
 function abortError(): Error {
@@ -121,14 +152,6 @@ function safeError(code: string): Error {
     case "slow_down": return new Error("Bot registration polling was rate limited");
     default: return new Error("Bot registration failed");
   }
-}
-
-export function permissionLauncher(config: Pick<RegisteredBot, "brand" | "appId">, missing: string[]): string {
-  const params = new URLSearchParams({
-    clientID: config.appId,
-    addons: encodeAddons({ scopes: { tenant: missing, user: [] } }),
-  });
-  return `https://${OPEN_DOMAINS[config.brand]}/page/launcher?${params}`;
 }
 
 function encodeAddons(manifest: object = addons): string {
@@ -199,7 +222,8 @@ async function wait(ms: number, signal: AbortSignal, deadlineSignal: AbortSignal
 
 /** Register a new bot app through the official Lark/Feishu device flow. */
 export async function registerBot(options: RegisterBotOptions): Promise<RegisteredBot> {
-  const { brand, allowExistingApp, signal, onUrl } = options;
+  const { brand, allowExistingApp, appId: targetAppId, scopes, signal, onUrl } = options;
+  if (targetAppId !== undefined && !targetAppId.trim()) throw new Error("appId must be a non-empty string");
   if (brand !== "feishu" && brand !== "lark") throw new Error("Unsupported registration brand");
   if (signal.aborted) throw abortError();
 
@@ -220,9 +244,10 @@ export async function registerBot(options: RegisterBotOptions): Promise<Register
   url.searchParams.set("from", "sdk");
   url.searchParams.set("source", "pi-lark-bot");
   url.searchParams.set("tp", "sdk");
-  url.searchParams.set("addons", encodeAddons());
-  // Omitting createOnly lets the official page select an existing app.
-  if (!allowExistingApp) url.searchParams.set("createOnly", "true");
+  url.searchParams.set("addons", encodeAddons(scopes ? { preset: false, scopes: { tenant: scopes, user: [] } } : addons));
+  if (targetAppId) url.searchParams.set("clientID", targetAppId);
+  // Targeting an app must not set createOnly, which takes precedence over clientID.
+  if (!allowExistingApp && !targetAppId) url.searchParams.set("createOnly", "true");
   onUrl(url.toString(), expiresIn);
 
   const deadline = Date.now() + expiresIn * 1000;
@@ -241,6 +266,9 @@ export async function registerBot(options: RegisterBotOptions): Promise<Register
     const appId = stringField(result.client_id);
     const appSecret = stringField(result.client_secret);
     if (appId && appSecret && result.error === undefined) {
+      if (signal.aborted) throw abortError();
+      if (deadlineSignal.aborted || Date.now() >= deadline) throw new Error("Bot registration expired");
+      if (targetAppId && appId !== targetAppId) throw new Error("Bot registration returned a different app");
       const adminId = info?.open_id;
       return { appId, appSecret, brand: info?.tenant_brand === "lark" ? "lark" : brand,
         ...(isUserOpenId(adminId) ? { adminId } : {}) };

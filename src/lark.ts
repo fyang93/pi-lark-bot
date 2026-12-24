@@ -5,6 +5,7 @@ import { basename, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as Lark from "@larksuiteoapi/node-sdk";
+import { PermissionPolicyError } from "./registration.ts";
 import { CardUpdateRateLimit, type BotConfig, type BotTransport, type IncomingMessage } from "./types.ts";
 import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.ts";
 
@@ -70,7 +71,8 @@ export class LarkTransport implements BotTransport {
     // Generated endpoint methods' second parameter is IRequestOptions, not an
     // Axios config, so a timeout there is ignored. This wrapper bounds normal
     // API calls, tenant-token exchange, and WS endpoint discovery for real SDKs.
-    const httpInstance = boundedHttp(sdk.defaultHttpInstance, domain);
+    const httpInstance = boundedHttp(sdk.defaultHttpInstance, domain,
+      () => this._state === "starting" ? new PermissionPolicyError(config, "token") : undefined);
     const common = { appId: config.appId, appSecret: config.appSecret, domain, httpInstance, logger: silentLogger, loggerLevel: 0 };
     this.client = new sdk.Client(common);
     this.attachmentCache = attachmentCacheDir ? new AttachmentCache(attachmentCacheDir) : undefined;
@@ -113,7 +115,8 @@ export class LarkTransport implements BotTransport {
         if (typeof info?.bot?.open_id !== "string" || !info.bot.open_id) throw new Error("Missing bot identity");
         this.botOpenId = info.bot.open_id;
         if (this._state === "starting") await this.ws.start({ eventDispatcher: this.dispatcher });
-      })().catch(() => this.failStart("无法启动 Lark 连接，请检查网络及应用凭据。"));
+      })().catch((error) => this.failStart(error instanceof PermissionPolicyError
+        ? error : "无法启动 Lark 连接，请检查网络及应用凭据。"));
     } catch {
       this.failStart("无法启动 Lark 连接，请检查网络及应用凭据。");
     }
@@ -260,8 +263,9 @@ export class LarkTransport implements BotTransport {
     }
   }
 
-  private failStart(message: string): void {
+  private failStart(reason: string | PermissionPolicyError): void {
     if (this._state !== "starting") return;
+    const error = typeof reason === "string" ? new Error(reason) : reason;
     this._state = "stopped";
     this.onMessage = undefined;
     this.onDisconnect = undefined;
@@ -269,10 +273,10 @@ export class LarkTransport implements BotTransport {
     this.pendingStart = undefined;
     if (pending) {
       clearTimeout(pending.timer);
-      pending.reject(new Error(message));
+      pending.reject(error);
     }
     this.close();
-    this.report(message);
+    this.report(error.message);
   }
 
   private settleStart(): void {
@@ -405,6 +409,7 @@ export class LarkTransport implements BotTransport {
       try { response = signal ? await waitForSdk(operation(), signal) : await operation(); }
       catch (error) {
         signal?.throwIfAborted();
+        if (error instanceof PermissionPolicyError) throw error;
         const http = (error as any)?.response;
         if (limited(http?.data?.code) || (kind === "card-update" && http?.status === 429)) throw new CardUpdateRateLimit();
         if (attempt === MAX_ATTEMPTS - 1) throw this.failure(undefined, error);
@@ -443,7 +448,8 @@ export class LarkTransport implements BotTransport {
   }
 }
 
-function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string): LarkSdk["defaultHttpInstance"] | undefined {
+function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string,
+  startupPolicyError: () => PermissionPolicyError | undefined): LarkSdk["defaultHttpInstance"] | undefined {
   if (!http) return undefined; // enables minimal SDK test doubles
   const primaryEndpoint = `${domain}/callback/ws/endpoint`;
   const fallbackEndpoint = `${domain === "https://open.larksuite.com" ? "https://open.feishu.cn" : "https://open.larksuite.com"}/callback/ws/endpoint`;
@@ -453,20 +459,27 @@ function boundedHttp(http: LarkSdk["defaultHttpInstance"], domain: string): Lark
     return { ...value, timeout: Math.min(Number(value.timeout) || maximum, maximum) };
   };
   const invoke = async (method: (...args: any[]) => any, args: unknown[], request: Record<string, unknown>) => {
+    // The SDK resolves business errors on 2xx but rejects HTTP errors with an Axios response.
+    const checkTokenPolicy = (code: unknown) => {
+      if (code !== 21001 || request.method !== "POST" || request.url !== `${domain}/open-apis/auth/v3/tenant_access_token/internal`) return;
+      const policyError = startupPolicyError();
+      if (policyError) throw policyError;
+    };
+    let response;
     try {
-      const response = await method.apply(http, args);
-      if (response?.code != null && response.code !== 0) {
-        debugLog("api-http-failure", { ...request, response });
-      }
-      return response;
+      response = await method.apply(http, args);
     } catch (error) {
       const failure = error as any;
+      checkTokenPolicy(failure?.response?.data?.code);
       // Preserve the full response JSON, not the Axios request/config object.
       debugLog("api-http-failure", { ...request, status: failure?.response?.status,
         headers: failure?.response?.headers, response: failure?.response?.data,
         errorMessage: error instanceof Error ? error.message : String(error), errorCode: failure?.code });
       throw error;
     }
+    checkTokenPolicy(response?.code);
+    if (response?.code != null && response.code !== 0) debugLog("api-http-failure", { ...request, response });
+    return response;
   };
   // Tenant token exchange calls HttpInstance.post(), whereas generated OpenAPI
   // methods call request(). Proxy both forms without changing SDK internals.
