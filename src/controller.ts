@@ -6,7 +6,7 @@ import { CardUpdateRateLimit } from "./types.ts";
 import { isMissing, readConfigSnapshot, readPrivateJson, updateConfig, writePrivateJson } from "./storage.ts";
 import { parseBuiltin, matchConfiguredCommand, hasContext, type BotCommand, type ConfiguredCommandMatch } from "./commands.ts";
 import { parseManagement, type ManagementIntent } from "./management.ts";
-import { MAX_PROMPT_BYTES, conversationKey, type BotConfigV2, type BotTransport, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
+import { MAX_PROMPT_BYTES, conversationKey, type BotConfigV2, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
 
 /** Where a full part may end: after a blank line, else a line break, else a sentence end, if that is in its second half. */
@@ -72,7 +72,7 @@ export class ProgressMessage {
   private editing = false;
   private nextEditAt = 0;
   private cooldown = 0;
-  constructor(private transport: BotTransport, private id: string, private interval = 1000,
+  constructor(private stream: ReplyStream, private interval = 350,
     private onError: (error: unknown) => void = () => {}) {}
   set(text: string): void {
     if (this.ended) return;
@@ -89,7 +89,7 @@ export class ProgressMessage {
   private async edit(text: string): Promise<void> {
     this.nextEditAt = Date.now() + this.interval;
     try {
-      await this.transport.update(this.id, text);
+      await this.stream.update(text);
       this.sent = text;
       this.cooldown = 0;
     } catch (error) {
@@ -113,10 +113,19 @@ export class ProgressMessage {
       this.schedule();
     });
   }
-  cancel(): void { this.ended = true; clearTimeout(this.timer); this.timer = undefined; }
-  async finish(text: string, signal?: AbortSignal): Promise<void> {
-    this.cancel(); // discard pending progress; only the final snapshot matters now
-    await this.pending;
+  async finish(text: string | undefined, signal?: AbortSignal): Promise<void> {
+    if (this.ended) return;
+    this.ended = true;
+    clearTimeout(this.timer);
+    try {
+      await this.pending;
+      if (text !== undefined) await this.writeFinal(text, signal);
+    } finally {
+      // A delivered answer must not be retried or truncated by cleanup errors.
+      await this.stream.close().catch(this.onError);
+    }
+  }
+  private async writeFinal(text: string, signal?: AbortSignal): Promise<void> {
     const final = splitText(text)[0]!;
     if (final === this.sent) return;
     for (let attempt = 0; !signal?.aborted; attempt++) {
@@ -150,9 +159,9 @@ class ChatOutput {
     if (!this.card) {
       const card = this.tail.then(async () => {
         if (this.closed) return undefined;
-        const id = await this.transport.send(this.chatId, "⏳ 正在处理中…");
-        const progress = new ProgressMessage(this.transport, id, this.interval, this.onError);
-        if (this.closed) { progress.cancel(); return undefined; }
+        const stream = await this.transport.startStream(this.chatId, "⏳ 正在处理中…");
+        const progress = new ProgressMessage(stream, this.interval, this.onError);
+        if (this.closed) { await progress.finish(undefined); return undefined; }
         if (this.card === card) { this.progress = progress; progress.set(`${this.status}\n\n${this.text}`); }
         return progress;
       });
@@ -165,7 +174,7 @@ class ChatOutput {
       this.card = undefined; this.progress = undefined; this.text = ""; this.status = "⏳ 正在处理中…";
       this.tail = card.then(async (progress) => {
         if (!progress) return;
-        if (this.closed) { progress.cancel(); return; }
+        if (this.closed) { await progress.finish(undefined); return; }
         const [first, ...rest] = splitText(text);
         await progress.finish(first!, this.stop.signal);
         for (const part of rest) {
@@ -180,7 +189,16 @@ class ChatOutput {
     } else this.progress?.set(`${this.status}\n\n${this.text}`);
   }
   drain(): Promise<void> { return this.tail; }
-  close(): void { this.closed = true; this.stop.abort(); this.progress?.cancel(); }
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.stop.abort();
+    const closing = this.progress?.finish(undefined).catch(this.onError) ?? this.tail;
+    // REST cleanup is best effort: do not hold shutdown for an HTTP timeout.
+    const timer = new AbortController();
+    this.tail = Promise.race([closing, sleep(2000, undefined, { signal: timer.signal })])
+      .finally(() => timer.abort());
+  }
 }
 
 interface HandoffQueue { tail: Promise<void>; count: number }

@@ -394,7 +394,9 @@ export default function larkBot(pi: ExtensionAPI): void {
               ? `（${error.message.slice(0, 240)}）` : "";
             ctx.ui.notify(`Lark 机器人操作失败${detail}，请检查网络、应用权限和对应的 herdr 标签页。历史已保存在本机。`, "error");
           };
-          const transport = new LarkTransport(config, onError, undefined, join(stateDir, "attachments"), cwd);
+          const transport = new LarkTransport(config, onError, undefined, join(stateDir, "attachments"), cwd, () => {
+            if (!shuttingDown) ctx.ui.notify("未获 cardkit:card:write 权限，已回退到普通卡片。可通过 /lark link 重新连接同一机器人补授权。", "warning");
+          });
           // Only outbound delivery uses worker IPC; management requires a sender event.
           let served: BotController | undefined;
           const workers = new HerdrWorkers({ cwd, stateDir, appId: config.appId, brand: config.brand,

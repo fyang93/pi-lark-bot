@@ -128,13 +128,18 @@ export interface WorkerFactory {
   close(): Promise<void>;
 }
 
+export interface ReplyStream {
+  update(text: string): Promise<void>;
+  close(): Promise<void>;
+}
+
 export interface BotTransport {
   readonly state?: string;
   /** onDisconnect signals terminal connection loss after startup, not SDK reconnect attempts. */
   start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void): Promise<void>;
   stop(): Promise<void>;
   send(chatId: string, text: string, replyTo?: string): Promise<string>;
-  update(messageId: string, text: string): Promise<void>;
+  startStream(chatId: string, text: string): Promise<ReplyStream>;
   /** Upload and deliver a local project file as a Feishu/Lark file message. */
   sendFile?(chatId: string, path: string, name?: string): Promise<string>;
   /** Resolve quoted resources only after sender authorization succeeds. */

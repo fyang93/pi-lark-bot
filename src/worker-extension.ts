@@ -62,22 +62,24 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (process.env.PI_LARK_BOT_WORKER === "1") setTimeout(() => process.exit(0), 5000).unref();
     void Promise.resolve(ctx?.abort()).catch(() => {}).finally(() => ctx?.shutdown());
   };
+  const discardText = () => { clearTimeout(textTimer); textTimer = undefined; queuedText = undefined; };
   const flushText = (): void => {
     clearTimeout(textTimer); textTimer = undefined;
     if (queuedText === undefined || stopping) return;
     if (socket && socket.writableLength > 256 * 1024) {
       textTimer = setTimeout(flushText, 150); return;
     }
+    outputOpen = true;
     send({ type: "text", text: queuedText }); queuedText = undefined;
   };
   const emit = (event: WorkerEvent): void => {
     if (!forwardReply || stopping) return;
-    outputOpen = event.type !== "done";
     if (event.type === "text") {
       queuedText = event.text;
       if (!textTimer) textTimer = setTimeout(flushText, 150);
     } else {
-      if (event.type === "done") { clearTimeout(textTimer); textTimer = undefined; queuedText = undefined; }
+      outputOpen = event.type !== "done";
+      if (event.type === "done") discardText();
       send(event);
     }
   };
@@ -136,34 +138,75 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     socket.on("data", receive);
     socket.on("error", () => socket?.destroy()); socket.on("close", shutdown);
   });
+  // Pi appends nextTurn and before_agent_start context to the initial
+  // prompt batch. Only that batch, not later steering, inherits the trigger.
+  let initialLarkBatch = false;
+  // Pi may continue a failed or truncated attempt without another input.
+  // A new input, unlike another assistant attempt, ends the previous reply.
+  let pendingEnd: Extract<WorkerEvent, { type: "done" }> | undefined;
+  const finishPending = () => {
+    if (pendingEnd) emit(pendingEnd);
+    pendingEnd = undefined;
+  };
+  pi.on("before_agent_start", event => {
+    initialLarkBatch = event.messageType === "custom" && event.message.customType === "lark_input";
+  });
   pi.on("message_start", (event) => {
     // Pi emits inputs here when consumed, not when queued.
-    if (event.message.role === "user") {
-      forwardReply = false;
-      outputOpen = false;
-      clearTimeout(textTimer); textTimer = undefined; queuedText = undefined;
-    } else if (event.message.role === "custom" && event.message.customType === "lark_input") forwardReply = true;
-    if (event.message.role === "assistant") { text = ""; emit({ type: "text", text }); }
+    if (event.message.role === "user" || event.message.role === "custom") {
+      const remote = event.message.role === "custom" && event.message.customType === "lark_input";
+      if (!remote && event.message.role === "custom" && initialLarkBatch && forwardReply) return;
+      finishPending();
+      if (!remote) {
+        initialLarkBatch = false;
+        discardText();
+        if (outputOpen) emit({ type: "done", text: "本次回复已结束。" });
+      }
+      forwardReply = remote;
+      text = "";
+    }
+    if (event.message.role === "assistant") {
+      initialLarkBatch = false;
+      pendingEnd = undefined;
+      text = "";
+      emit({ type: "text", text });
+    }
   });
   pi.on("message_update", (event) => {
     if (event.message.role === "assistant") { text = textFrom(event.message); emit({ type: "text", text }); }
   });
   pi.on("message_end", (event) => {
-    if (event.message.role !== "assistant") return;
+    if (!forwardReply || event.message.role !== "assistant") return;
     const reason = event.message.stopReason;
+    if (reason === "error") {
+      discardText();
+      pendingEnd = { type: "done", text: "Pi 回合执行失败。", error: true };
+      return;
+    }
     // Pi may only attach the phase at the end of a streamed block. Close its
     // bubble exactly once, not the turn: later progress opens the next card.
     const commentary: string[] = [];
-    text = textFrom(event.message, reason === "aborted" || reason === "error" ? undefined : commentary);
+    text = textFrom(event.message, reason === "aborted" ? undefined : commentary);
     for (const note of commentary) emit({ type: "done", text: note });
+    if (reason === "length") {
+      pendingEnd = { type: "done", text: (text ? text + "\n\n" : "") + "⚠️ 回复达到长度限制，已截断。" };
+      return;
+    }
     if (commentary.length && !text.trim()) return;
-    if (reason === "toolUse") { emit({ type: "text", text }); return; }
-    emit({ type: "done", text: reason === "aborted" ? "⏹ 已停止当前回合。" : text || (reason === "error" ? "Pi 回合执行失败。" : "（没有文本回复）"), error: reason === "error" });
+    if (reason === "toolUse" || (reason !== "aborted" && event.message.content.some(part => part.type === "toolCall"))) {
+      emit({ type: "text", text });
+      return;
+    }
+    emit({ type: "done", text: reason === "aborted" ? "⏹ 已停止当前回合。" : text || "（没有文本回复）", error: false });
+    forwardReply = false;
   });
   pi.on("tool_execution_start", (event) => emit({ type: "progress", text: `正在调用工具：${event.toolName}` }));
   pi.on("tool_execution_end", (event) => emit({ type: "progress", text: `${event.isError ? "工具执行失败" : "工具执行完成"}：${event.toolName}` }));
   pi.on("agent_settled", () => {
-    if (outputOpen) emit({ type: "done", text: text || "当前回合已结束。" });
+    if (pendingEnd) finishPending();
+    else if (outputOpen || queuedText !== undefined) emit({ type: "done", text: text || "当前回合已结束。" });
+    initialLarkBatch = false;
+    forwardReply = false;
   });
   pi.on("ui_prompt_start", () => { if (outputOpen) emit({ type: "progress", text: "正在等待本地确认…" }); });
   const blockSwitch = () => {

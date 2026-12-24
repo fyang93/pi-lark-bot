@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { PermissionPolicyError } from "./registration.ts";
 import { STATE_DIR_NAME } from "./storage.ts";
-import { CardUpdateRateLimit, type BotConfig, type BotTransport, type IncomingMessage } from "./types.ts";
+import { CardUpdateRateLimit, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage } from "./types.ts";
 import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.ts";
 
 /** The SDK surface used here; exported so integration tests can supply a real-shaped fake. */
@@ -57,6 +57,7 @@ export class LarkTransport implements BotTransport {
   private pendingStart?: PendingStart;
   private _state: LarkTransportState = "stopped";
   private botOpenId?: string;
+  private cardKitRetryAt = 0;
   private readonly attachmentCache?: AttachmentCache;
 
   constructor(
@@ -65,6 +66,7 @@ export class LarkTransport implements BotTransport {
     sdk: LarkSdk = Lark as unknown as LarkSdk,
     attachmentCacheDir?: string,
     private readonly projectDir = process.cwd(),
+    private readonly onCardKitDenied?: () => void,
   ) {
     if (!config.appId || !config.appSecret) throw new Error("请先配置 Lark 应用凭据。");
     // Product brand and the app's long-connection region can differ.
@@ -138,6 +140,60 @@ export class LarkTransport implements BotTransport {
 
   async send(chatId: string, text: string, replyTo?: string): Promise<string> {
     return this.sendCard(chatId, card(text), replyTo);
+  }
+
+  async startStream(chatId: string, text: string): Promise<ReplyStream> {
+    const kit = this.client.cardkit.v1;
+    const element_id = "reply";
+    const body = card(text, element_id);
+    // Older installations may still be waiting for CardKit approval. Only
+    // fall back before sending anything: an ambiguous IM send must not duplicate.
+    const created = Date.now() < this.cardKitRetryAt ? undefined : await this.request(() => kit.card.create({
+      data: { type: "card_json", data: JSON.stringify(body) },
+    }), { kind: "card-create" }).catch(error => {
+      if (error instanceof PermissionPolicyError) throw error;
+      debugLog("cardkit-create-failed", {});
+      return undefined;
+    });
+    if (!created) {
+      const id = await this.send(chatId, text);
+      return { update: value => this.update(id, value), close: async () => {} };
+    }
+    this.cardKitRetryAt = 0;
+    const card_id = created.data?.card_id;
+    if (typeof card_id !== "string" || !card_id) throw this.failure();
+    const messageId = await this.sendCard(chatId, { type: "card", data: { card_id } });
+    debugLog("stream-start", { messageId, card_id });
+
+    // Sequence is per card. Transport retries must reuse both sequence and UUID.
+    let sequence = 0, enabledAt = Date.now();
+    const stamp = () => ({ sequence: ++sequence, uuid: randomUUID() });
+    const setStreaming = async (streaming_mode: boolean) => {
+      const data = { ...stamp(), settings: JSON.stringify({ config: { streaming_mode } }) };
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await this.request(() => kit.card.settings({ path: { card_id }, data }), { kind: "card-update" });
+          break;
+        } catch (error) {
+          if (!(error instanceof CardUpdateRateLimit) || attempt >= 2) throw error;
+          await sleep(500 * (2 ** attempt));
+        }
+      }
+      enabledAt = Date.now();
+    };
+    return {
+      update: async (value) => {
+        // CardKit expires streaming mode ten minutes after activation, even
+        // when a tool is still running. Renew lazily on the next snapshot.
+        if (Date.now() - enabledAt >= 9 * 60_000) await setStreaming(true);
+        const data = { ...stamp(), content: cardMarkdown(value) };
+        await this.request(() => kit.cardElement.content({ path: { card_id, element_id }, data }), { kind: "card-update" });
+      },
+      close: async () => {
+        await setStreaming(false);
+        debugLog("stream-closed", { messageId, card_id, sequence });
+      },
+    };
   }
 
   async update(messageId: string, text: string): Promise<void> { await this.updateCard(messageId, card(text)); }
@@ -402,7 +458,14 @@ export class LarkTransport implements BotTransport {
     throw this.failure();
   }
 
-  private async request(operation: () => Promise<any>, { kind, signal }: { kind?: "card-update"; signal?: AbortSignal } = {}): Promise<any> {
+  private async request(operation: () => Promise<any>, { kind, signal }: { kind?: "card-update" | "card-create"; signal?: AbortSignal } = {}): Promise<any> {
+    const denied = (code: unknown) => {
+      if (kind !== "card-create" || Number(code) !== 99991672) return false;
+      const notify = !this.cardKitRetryAt;
+      this.cardKitRetryAt = Date.now() + 60_000;
+      if (notify) this.onCardKitDenied?.();
+      return true;
+    };
     const limited = (code: unknown) => kind === "card-update" && [230429, 230020, 99991400].includes(Number(code));
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       let response: any;
@@ -412,12 +475,14 @@ export class LarkTransport implements BotTransport {
         signal?.throwIfAborted();
         if (error instanceof PermissionPolicyError) throw error;
         const http = (error as any)?.response;
+        if (denied(http?.data?.code)) return undefined;
         if (limited(http?.data?.code) || (kind === "card-update" && http?.status === 429)) throw new CardUpdateRateLimit();
         if (attempt === MAX_ATTEMPTS - 1) throw this.failure(undefined, error);
         await delay(attempt, signal);
         continue;
       }
       if (response?.code === 0) return response;
+      if (denied(response?.code)) return undefined;
       if (limited(response?.code)) throw new CardUpdateRateLimit(); // scheduler backs off; HTTP layer logged the response
       // Generated SDK methods may swallow an HTTP exception and return undefined.
       // Treat that as a transport failure rather than a non-retryable business code.
@@ -641,8 +706,11 @@ function quotedMessageText(value: unknown): string | undefined {
   return result || undefined;
 }
 
-function card(text: string): object {
-  return { schema: "2.0", config: { width_mode: "fill" }, body: { elements: [{ tag: "markdown", content: cardMarkdown(text) }] } };
+function card(text: string, element_id?: string): object {
+  return {
+    schema: "2.0", config: { width_mode: "fill", streaming_mode: element_id ? true : undefined },
+    body: { elements: [{ tag: "markdown", element_id, content: cardMarkdown(text) }] },
+  };
 }
 
 /**
