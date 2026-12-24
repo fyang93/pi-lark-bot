@@ -4,7 +4,6 @@ import type { BotConfig } from "./types.ts";
 
 export interface UserGrant {
   token: string;
-  scopes: string[];
   expiresAt: number;
 }
 
@@ -27,6 +26,8 @@ export async function authorizeUser(
       body: form ? new URLSearchParams(form) : undefined,
       signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
     });
+    if (response.status >= 500) throw new Error("Lark temporarily unavailable");
+    if (!form && !response.ok) throw retry;
     const data = await response.json() as Record<string, unknown>;
     if (!data || typeof data !== "object" || (!response.ok && !data.error)) throw retry;
     if (data.error === "invalid_scope" || data.error === "unauthorized_client") throw apply;
@@ -41,7 +42,8 @@ export async function authorizeUser(
     ? "，输入验证码 " + device.user_code : "";
   const deadline = Date.now() + Math.min(300, Number(device.expires_in ?? 240)) * 1000;
   let interval = Math.max(1, Number(device.interval) || 5);
-  await send(`请用当前私聊账号[点击授权](${link})${code}，确认后自动继续。不要转发。\n本次申请：${scopes.join("、")}。如非本人发起，请拒绝或发送 /stop。`);
+  if (Date.now() >= deadline) throw expired;
+  await send(`请用当前私聊账号[点击授权](${link})${code}，确认后自动继续。链接最多有效 5 分钟，请勿转发。\n本次申请：${scopes.join("、")}。如非本人发起，请拒绝或发送 /stop。`);
   while (Date.now() + interval * 1000 < deadline) {
     await sleep(interval * 1000, undefined, { signal });
     if (Date.now() >= deadline) break;
@@ -63,12 +65,24 @@ export async function authorizeUser(
     const token = result.access_token;
     if (result.error || typeof token !== "string" || !token || Number(result.expires_in) <= 0) throw retry;
     const granted = typeof result.scope === "string" ? result.scope.split(/[ ,]+/).filter(Boolean) : scopes;
-    if (scopes.some(s => !granted.includes(s))) throw apply;
-    const info = await request("https://" + OPEN_DOMAINS[config.brand] + "/open-apis/authen/v1/user_info", "Bearer " + token);
-    if (info.code !== 0 || (info.data as { open_id?: string } | undefined)?.open_id !== sender)
-      throw new WorkspaceError("未能核对授权账号与私聊发送者一致，未执行。请用当前私聊账号重新授权。");
+    const missing = scopes.filter(s => !granted.includes(s));
+    if (missing.length) throw new WorkspaceError("未获得所需权限，请确认已勾选并重新授权。如应用尚未开通，请管理员检查：" + scopeApplyUrl(config, missing));
     const ttl = Number(result.expires_in);
-    return { token, scopes: granted, expiresAt: Date.now() + (Number.isFinite(ttl) ? Math.min(7200, ttl) - 60 : 0) * 1000 };
+    const expiresAt = Date.now() + (Number.isFinite(ttl) ? Math.min(7200, ttl) - 60 : 0) * 1000;
+    // Retry only the idempotent account lookup. Never replay a token exchange or CLI write.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const info = await request("https://" + OPEN_DOMAINS[config.brand] + "/open-apis/authen/v1/user_info", "Bearer " + token);
+        if (info.code !== 0 || (info.data as { open_id?: string } | undefined)?.open_id !== sender)
+          throw new WorkspaceError("未能核对授权账号与私聊发送者一致，未执行。请用当前私聊账号重新授权。");
+        return { token, expiresAt };
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error instanceof WorkspaceError) throw error;
+        if (attempt >= 2) throw retry;
+        await sleep(500 * (attempt + 1), undefined, { signal });
+      }
+    }
   }
   throw expired;
 }

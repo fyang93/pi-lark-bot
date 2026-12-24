@@ -257,7 +257,7 @@ export class BotController {
   private readonly rejected = new Set<string>();
   private admission: Promise<void> = Promise.resolve();
   private pendingBatch?: IncomingMessage[];
-  private readonly workspace = new Workspace();
+  private readonly workspace: Workspace;
   private readonly workspaceCalls = new Map<AbortController, { key: string; senderId: string; groupId?: string }>();
   private readonly chats = new Map<string, string>();
   private readonly channels = new Map<string, { worker: ConversationWorker; output: ChatOutput }>();
@@ -273,7 +273,10 @@ export class BotController {
   private configReloadTail: Promise<void> = Promise.resolve();
   private startupGate?: Promise<void>;
   private openStartupGate?: () => void;
-  constructor(private options: ControllerOptions) { this.onError = options.onError ?? (() => {}); }
+  constructor(private options: ControllerOptions) {
+    this.onError = options.onError ?? (() => {});
+    this.workspace = new Workspace(options.stateDir);
+  }
   get status() { return { active: this.active, connection: this.options.transport.state ?? (this.active ? "connected" : "stopped"), users: this.users.size,
     allowlisted: this.options.config.allowlist.length, sessions: this.options.workers.list?.() ?? [],
     pushTarget: this.pushTarget ? { chatId: this.pushTarget.chatId, chatType: this.pushTarget.chatType } : undefined,
