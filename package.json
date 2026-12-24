@@ -1,10 +1,10 @@
 {
-  "name": "pi-lark-bot",
+  "name": "pi-lark",
   "private": true,
   "version": "0.1.6",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/norepfy/pi-lark-bot.git"
+    "url": "git+https://github.com/norepfy/pi-lark.git"
   },
   "description": "Opt-in Feishu/Lark bot with independent per-user and per-group pi sessions in herdr",
   "type": "module",

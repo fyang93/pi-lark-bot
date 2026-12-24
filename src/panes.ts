@@ -142,7 +142,7 @@ class PaneWorker implements ConversationWorker {
     try { if (!(await stat(this.options.cwd)).isDirectory()) throw new Error(); }
     catch { throw new Error("Pi worker project directory is unavailable"); }
     await privateDir(dirname(this.sessionFile)); this.checkOpen();
-    this.tempDir = await mkdtemp(join(tmpdir(), "pi-lark-bot-")); this.checkOpen();
+    this.tempDir = await mkdtemp(join(tmpdir(), "pi-lark-")); this.checkOpen();
     const socketPath = join(this.tempDir, "controller.sock");
     this.server = createServer((socket) => this.accept(socket, runId, token, resolveReady));
     // Keep an error listener after listen too: server errors must not crash the controller.
@@ -163,9 +163,9 @@ class PaneWorker implements ConversationWorker {
     this.checkOpen();
     const childEnv: NodeJS.ProcessEnv = { ...process.env, ...this.options.env };
     for (const key of Object.keys(childEnv)) {
-      if (key.startsWith("PI_SUBAGENT_") || key.startsWith("PI_LARK_BOT_") || ["PI_SESSION_ID", "PI_SESSION_FILE"].includes(key)) delete childEnv[key];
+      if (key.startsWith("PI_SUBAGENT_") || key.startsWith("PI_LARK_") || ["PI_SESSION_ID", "PI_SESSION_FILE"].includes(key)) delete childEnv[key];
     }
-    Object.assign(childEnv, { PI_LARK_BOT_WORKER: "1", PI_LARK_BOT_BRAND: this.options.brand ?? "lark", PI_LARK_BOT_SOCKET: socketPath, PI_LARK_BOT_RUN_ID: runId, PI_LARK_BOT_TOKEN: token });
+    Object.assign(childEnv, { PI_LARK_WORKER: "1", PI_LARK_BRAND: this.options.brand ?? "lark", PI_LARK_SOCKET: socketPath, PI_LARK_RUN_ID: runId, PI_LARK_TOKEN: token });
     const extension = this.options.workerExtensionPath ?? fileURLToPath(new URL("./worker-extension.ts", import.meta.url));
     const args = ["--session", this.sessionFile, "-e", extension];
     const model = savedModel(this.sessionFile) ?? this.options.model;

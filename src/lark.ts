@@ -33,11 +33,11 @@ const RETRYABLE_CODES = new Set([90002, 90013, 99991400, 99991663]);
 const silentLogger = Object.freeze({
   fatal() {}, error() {}, warn() {}, info() {}, debug() {}, trace() {},
 });
-const debugEnabled = process.env.PI_LARK_BOT_DEBUG === "1";
+const debugEnabled = process.env.PI_LARK_DEBUG === "1";
 
 function debugLog(event: string, value: unknown): void {
   if (!debugEnabled) return;
-  let line = `[pi-lark-bot debug] ${event}`;
+  let line = `[pi-lark debug] ${event}`;
   try { line += ` ${JSON.stringify(value)}`; } catch { /* keep the event name */ }
   try { console.error(line); } catch { /* diagnostics must not affect delivery */ }
   try { appendFileSync(resolve(process.cwd(), ".pi", STATE_DIR_NAME, "debug.log"), `${new Date().toISOString()} ${line}\n`, { mode: 0o600 }); }

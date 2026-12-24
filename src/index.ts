@@ -27,7 +27,7 @@ function inHerdr(): boolean {
 
 /** Loading only registers commands, tools and hooks; no sockets, timers or auth. */
 export default function larkBot(pi: ExtensionAPI): void {
-  if (process.env.PI_LARK_BOT_WORKER === "1") return;
+  if (process.env.PI_LARK_WORKER === "1") return;
   let controller: BotController | undefined;
   let release: ((() => Promise<void>) & { token: string }) | undefined;
   let closePush: (() => Promise<void>) | undefined;
@@ -42,7 +42,7 @@ export default function larkBot(pi: ExtensionAPI): void {
   // An authorization problem takes priority over the local session's role.
   function refreshBadge(ctx: ExtensionContext): void {
     if (shuttingDown) return;
-    ctx.ui.setStatus("lark-bot", missingPermissions ? botBadge("🥚", missingPermissions.brand)
+    ctx.ui.setStatus("lark", missingPermissions ? botBadge("🥚", missingPermissions.brand)
       : started && controller?.status.active ? botBadge("🐥", started.brand) : peerStatus);
   }
   function awaitGrants(ctx: ExtensionContext, config: RegisteredBot, policy?: PermissionPolicyError): void {
@@ -213,7 +213,7 @@ export default function larkBot(pi: ExtensionAPI): void {
   }
   pi.on("session_shutdown", async (event, ctx) => {
     shuttingDown = true; setupAbort.abort(); clearInterval(statusTimer); unwatch?.();
-    if (controller || peerStatus || missingPermissions) ctx?.ui.setStatus("lark-bot", undefined);
+    if (controller || peerStatus || missingPermissions) ctx?.ui.setStatus("lark", undefined);
     await restoringTask?.catch(() => {});
     await stop();
   });
@@ -325,14 +325,14 @@ export default function larkBot(pi: ExtensionAPI): void {
               // Keep the project lock throughout replacement so peers cannot take over.
               unlock = release;
               release = undefined;
-              ctx.ui.setStatus("lark-bot", undefined);
+              ctx.ui.setStatus("lark", undefined);
               await stop();
               if (shuttingDown) return;
             }
             const saved = await saveCredentials(stateDir, config);
             lastAutomaticError = undefined;
             missingPermissions = undefined;
-            ctx.ui.setStatus("lark-bot", undefined);
+            ctx.ui.setStatus("lark", undefined);
             ctx.ui.notify(`Credentials saved in project ${CONFIG_DIR_NAME}/${STATE_DIR_NAME}/. Checking bot permissions…`, "info");
             let permissionFailure: PermissionFailure | undefined;
             const recordFailure = (failure?: PermissionFailure) => { permissionFailure = failure; };

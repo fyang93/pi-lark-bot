@@ -242,7 +242,7 @@ export async function registerBot(options: RegisterBotOptions): Promise<Register
   const interval = Math.min(rawInterval > 0 ? rawInterval : DEFAULT_INTERVAL_SECONDS, 60) * 1000;
   const url = officialAuthorizationUrl(verification);
   url.searchParams.set("from", "sdk");
-  url.searchParams.set("source", "pi-lark-bot");
+  url.searchParams.set("source", "pi-lark");
   url.searchParams.set("tp", "sdk");
   url.searchParams.set("addons", encodeAddons(scopes ? { preset: false, scopes: { tenant: scopes, user: [] } } : addons));
   if (targetAppId) url.searchParams.set("clientID", targetAppId);

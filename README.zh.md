@@ -1,4 +1,4 @@
-# pi-lark-bot
+# pi-lark
 
 [English](README.md)
 
@@ -11,16 +11,16 @@
 准备 Node.js 22+、已配置模型的 Pi 和 [herdr](https://herdr.dev)。在信任的目标项目目录安装：
 
 ```sh
-pi install --local git:github.com/norepfy/pi-lark-bot
+pi install --local git:github.com/norepfy/pi-lark
 ```
 
 也可以改用本地源码（两种方式二选一），将下面的路径替换为实际绝对路径：
 
 ```sh
-cd /absolute/path/to/pi-lark-bot
+cd /absolute/path/to/pi-lark
 npm ci --omit=dev --omit=peer
 cd /absolute/path/to/target-project
-pi install -l /absolute/path/to/pi-lark-bot
+pi install -l /absolute/path/to/pi-lark
 ```
 
 在 herdr 中从目标项目启动交互式 Pi，信任该项目；已运行的 Pi 先执行 `/reload`。在本机输入 **配置 Lark Bot** 或 `/lark link`，按提示扫码绑定管理员。确认权限、事件订阅和应用发布后，已绑定管理员的可信项目会自动监听。详见[首次配置](SETUP.md)。

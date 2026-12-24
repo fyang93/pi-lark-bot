@@ -1,4 +1,4 @@
-# 配置 pi-lark-bot
+# 配置 pi-lark
 
 ## 首次连接
 

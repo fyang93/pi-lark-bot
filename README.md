@@ -1,4 +1,4 @@
-# pi-lark-bot
+# pi-lark
 
 [简体中文](README.zh.md)
 
@@ -11,16 +11,16 @@ Message the bot directly in Feishu / Lark, or `@mention` it in a group chat, to 
 Requires Node.js 22+, Pi with a configured model, and [herdr](https://herdr.dev). Install inside a trusted target project:
 
 ```sh
-pi install --local git:github.com/norepfy/pi-lark-bot
+pi install --local git:github.com/norepfy/pi-lark
 ```
 
 Or install from a local checkout (choose one), replacing the path with the real absolute path:
 
 ```sh
-cd /absolute/path/to/pi-lark-bot
+cd /absolute/path/to/pi-lark
 npm ci --omit=dev --omit=peer
 cd /absolute/path/to/target-project
-pi install -l /absolute/path/to/pi-lark-bot
+pi install -l /absolute/path/to/pi-lark
 ```
 
 Start an interactive Pi session in `herdr` from the target project and trust the project (if Pi is already running, run `/reload` first). In the local terminal, enter **配置 Lark Bot** or `/lark link` and scan the QR code to bind the admin. Once permissions, event subscriptions, and app publishing are complete, trusted projects with a bound admin listen automatically. See [initial setup](SETUP.md).

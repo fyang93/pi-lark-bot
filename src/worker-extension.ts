@@ -30,9 +30,9 @@ function textFrom(message: { content: unknown }, commentary?: string[]): string 
 
 /** A chat-bound bridge, not a task scheduler. Pi owns execution and follow-up queuing. */
 export default function larkWorkerExtension(pi: ExtensionAPI): void {
-  const socketPath = process.env.PI_LARK_BOT_SOCKET;
-  const runId = process.env.PI_LARK_BOT_RUN_ID;
-  const token = process.env.PI_LARK_BOT_TOKEN;
+  const socketPath = process.env.PI_LARK_SOCKET;
+  const runId = process.env.PI_LARK_RUN_ID;
+  const token = process.env.PI_LARK_TOKEN;
   let socket: Socket | undefined, ctx: ExtensionContext | undefined, buffer = "";
   let stopping = false, forwardReply = false, outputOpen = false, text = "";
   let textTimer: NodeJS.Timeout | undefined, queuedText: string | undefined;
@@ -59,7 +59,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   const shutdown = (): void => {
     if (stopping) return;
     cleanup();
-    if (process.env.PI_LARK_BOT_WORKER === "1") setTimeout(() => process.exit(0), 5000).unref();
+    if (process.env.PI_LARK_WORKER === "1") setTimeout(() => process.exit(0), 5000).unref();
     void Promise.resolve(ctx?.abort()).catch(() => {}).finally(() => ctx?.shutdown());
   };
   const discardText = () => { clearTimeout(textTimer); textTimer = undefined; queuedText = undefined; };
@@ -129,7 +129,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   });
   pi.on("session_start", (_event, eventCtx) => {
     ctx = eventCtx;
-    ctx.ui.setStatus("lark-bot", botBadge("🐣", process.env.PI_LARK_BOT_BRAND));
+    ctx.ui.setStatus("lark", botBadge("🐣", process.env.PI_LARK_BRAND));
     if (!socketPath || !runId || !token) {
       ctx.ui.notify("Lark 会话未配置本机通信连接，请重新打开会话。", "error"); ctx.shutdown(); return;
     }
@@ -214,5 +214,5 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     return { cancel: true as const };
   };
   pi.on("session_before_switch", blockSwitch); pi.on("session_before_fork", blockSwitch);
-  pi.on("session_shutdown", () => { ctx?.ui.setStatus("lark-bot", undefined); cleanup(); socket?.end(); });
+  pi.on("session_shutdown", () => { ctx?.ui.setStatus("lark", undefined); cleanup(); socket?.end(); });
 }
