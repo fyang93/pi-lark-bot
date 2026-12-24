@@ -201,6 +201,13 @@ class ChatOutput {
   }
 }
 
+const HISTORY_LIMIT = 10_000, ADMISSION_BATCH_LIMIT = 64;
+
+function remember(ids: Set<string>, id: string): void {
+  ids.add(id);
+  if (ids.size > HISTORY_LIMIT) ids.delete(ids.values().next().value!);
+}
+
 interface HandoffQueue { tail: Promise<void>; count: number }
 export interface ControllerOptions {
   config: BotConfigV2;
@@ -241,11 +248,13 @@ export class BotController {
   // Only terminal WS loss needs failure replies. Never replay these IDs.
   private undelivered?: IncomingMessage[];
   private users = new Map<string, HandoffQueue>();
-  private readonly running = new Map<string, AbortController>();
+  // One active handoff or configured command per conversation; /stop and shutdown share its cancellation.
+  private readonly running = new Map<string, { controller: AbortController; command?: string }>();
   // A flood of denied messages must not evict the IDs of executed tasks.
   private readonly seen = new Set<string>();
   private readonly rejected = new Set<string>();
   private admission: Promise<void> = Promise.resolve();
+  private pendingBatch?: IncomingMessage[];
   private readonly chats = new Map<string, string>();
   private readonly channels = new Map<string, { worker: ConversationWorker; output: ChatOutput }>();
   private get pushTarget(): PushTarget | undefined {
@@ -254,7 +263,6 @@ export class BotController {
   }
   private pushBudget: Array<{ at: number; pending: boolean }> = [];
   private readonly onError: (error: unknown) => void;
-  private readonly commandStop = new AbortController();
   private configWatcher?: FSWatcher;
   private configFingerprint?: string;
   private configReloadTimer?: NodeJS.Timeout;
@@ -277,7 +285,7 @@ export class BotController {
         const stored = await readPrivateJson(join(this.options.stateDir, file)) as { appId: string; ids: string[] };
         if (!stored || !Array.isArray(stored.ids) || stored.ids.some((x) => typeof x !== "string"))
           throw new Error(`${file} 格式无效，请检查消息去重记录。`);
-        if (stored.appId === this.options.config.appId) for (const id of stored.ids.slice(-10_000)) ids.add(id);
+        if (stored.appId === this.options.config.appId) for (const id of stored.ids.slice(-HISTORY_LIMIT)) ids.add(id);
       } catch (error) { if (!isMissing(error)) throw error; }
     }
     if (this.stopping) throw new Error("Lark 控制端在启动期间已停止。");
@@ -385,29 +393,55 @@ export class BotController {
     if (!this.active) return Promise.resolve();
     if (message.chatType !== undefined && message.chatType !== "p2p" && message.chatType !== "group") return Promise.resolve();
     if (message.chatType === "group" && !message.mentionedBot) return Promise.resolve();
-    const admission = this.admission.then(async () => {
-      if (this.startupGate) await this.startupGate;
+    if (!this.pendingBatch) {
+      const batch: IncomingMessage[] = [];
+      this.pendingBatch = batch;
+      this.admission = this.admission.then(() => this.admitBatch(batch)).catch(this.onError);
+    }
+    this.pendingBatch.push(message);
+    if (this.pendingBatch.length >= ADMISSION_BATCH_LIMIT) this.pendingBatch = undefined;
+    return Promise.resolve();
+  }
+
+  // Seal the tail so later arrivals cannot overtake a card action or extend a drain.
+  private admissionBarrier(): Promise<void> {
+    this.pendingBatch = undefined;
+    return this.admission;
+  }
+
+  private async admitBatch(batch: IncomingMessage[]): Promise<void> {
+    if (this.pendingBatch === batch) this.pendingBatch = undefined;
+    if (this.startupGate) await this.startupGate;
+    // Only coalesce consecutive denials. Persist them before any accepted event
+    // (including grants), and at the end of this bounded batch, even on shutdown.
+    let dirty = false;
+    const flushRejected = async () => {
+      dirty = false;
+      await writePrivateJson(join(this.options.stateDir, "rejected.json"), {
+        appId: this.options.config.appId, ids: [...this.rejected],
+      }).catch(this.onError); // On disk failure keep denials in memory.
+    };
+    const admit = async (message: IncomingMessage) => {
       if (this.active) await this.syncConfig();
       const groupId = message.chatType === "group" ? message.chatId : undefined;
       if ((!this.active && !this.undelivered) || this.seen.has(message.id) || this.rejected.has(message.id)) return;
-      const allowed = this.isAllowed(message.userId, groupId);
-      const history = allowed ? this.seen : this.rejected;
+      if (!this.isAllowed(message.userId, groupId)) {
+        remember(this.rejected, message.id);
+        dirty = true;
+        return;
+      }
+      if (dirty) await flushRejected();
       try {
-        await writePrivateJson(join(this.options.stateDir, allowed ? "seen.json" : "rejected.json"), {
-          appId: this.options.config.appId, ids: [...history, message.id].slice(-10_000),
+        await writePrivateJson(join(this.options.stateDir, "seen.json"), {
+          appId: this.options.config.appId, ids: [...this.seen, message.id].slice(-HISTORY_LIMIT),
         });
       } catch (error) {
         this.onError(error);
-        // Keep denials in memory on disk failure. No work has run yet for an
-        // accepted event, so leave that ID available for a retry.
-        if (allowed) {
-          this.controlReply(message, "⚠️ 本地状态写入失败，这条消息没有执行，请重新发送。");
-          return;
-        }
+        // No work has run yet, so leave the ID available for a retry.
+        this.controlReply(message, "⚠️ 本地状态写入失败，这条消息没有执行，请重新发送。");
+        return;
       }
-      history.add(message.id);
-      if (history.size > 10_000) history.delete(history.values().next().value!);
-      if (!allowed) return;
+      remember(this.seen, message.id);
       if (!this.active) { this.undelivered?.push(message); return; }
       const key = conversationKey(message);
       // Management is bound to the original event, never a shared worker or model call.
@@ -436,7 +470,7 @@ export class BotController {
               `命令 /${configuredCommand.name} 的配置已变化或已删除，未执行旧任务。`, message.id);
             return;
           }
-          await this.executeConfiguredCommand(message, current);
+          await this.executeConfiguredCommand(message, key, current);
           return;
         }
         await this.execute(message);
@@ -450,10 +484,9 @@ export class BotController {
         return;
       }
       this.enqueue(queue, run);
-    });
-    this.admission = admission.catch(this.onError);
-    // Do not make the SDK's event acknowledgement wait for disk or model work.
-    return Promise.resolve();
+    };
+    for (const message of batch) await admit(message).catch(this.onError);
+    if (dirty) await flushRejected();
   }
 
   private enqueue(queue: HandoffQueue, run: () => Promise<void>): Promise<void> {
@@ -535,13 +568,16 @@ export class BotController {
   // to wait for the worker's IPC acknowledgement (up to ten seconds).
   private async interrupt(key: string): Promise<string> {
     const current = this.running.get(key), worker = this.liveChannel(key)?.worker;
-    current?.abort();
+    current?.controller.abort();
+    const command = current?.command ? `已请求停止自定义命令 ${current.command}。` : "";
+    if (command && !worker?.interrupt) return command;
+    if (!current && !worker) return "当前没有会话。";
     try { await worker?.interrupt?.(); }
     catch (error) {
       this.onError(error);
-      return "无法确认 Pi 是否已停止，请检查对应的 herdr 标签页。";
+      return command + "无法确认 Pi 是否已停止，请检查对应的 herdr 标签页。";
     }
-    return current || worker ? "已请求 Pi 中断当前操作；已交给 Pi 的排队消息由 Pi 管理。" : "当前没有会话。";
+    return command + "已请求 Pi 中断当前操作；已交给 Pi 的排队消息由 Pi 管理。";
   }
 
   private async commandFailed(error: unknown, name: BotCommand["name"], chatId: string, replyTo: string): Promise<void> {
@@ -613,7 +649,7 @@ export class BotController {
 
   /** Handle a card callback only when it belongs to a model picker we created. */
   async handleModelCardAction(messageId: string, chatId: string, operatorId: string | undefined, value: unknown): Promise<void> {
-    await this.admission;
+    await this.admissionBarrier();
     if (this.active) await this.syncConfig();
     const card = this.modelCards.get(chatId), action = parseModelCardAction(value);
     if (!card || !action || card.messageId !== messageId || card.ownerId && card.ownerId !== operatorId ||
@@ -701,7 +737,7 @@ export class BotController {
     return { ok: true, text: `已推送到${target.chatType === "group" ? "群聊" : "私聊"} ${target.chatId}。${notice}` };
   }
 
-  private async executeConfiguredCommand(message: IncomingMessage, match: ConfiguredCommandMatch): Promise<void> {
+  private async executeConfiguredCommand(message: IncomingMessage, key: string, match: ConfiguredCommandMatch): Promise<void> {
     const label = `/${match.name}`;
     if (hasContext(message)) {
       await this.options.transport.send(message.chatId, `${label} 不接受引用或附件，未执行命令。`, message.id);
@@ -711,13 +747,18 @@ export class BotController {
       await this.options.transport.send(message.chatId, `用法：${label}（该命令为固定配置，不接受额外参数、引用或附件。）`, message.id);
       return;
     }
-    const result = await runCommand(match.def, {
-      cwd: this.options.projectDir ?? dirname(dirname(this.options.stateDir)),
-      timeoutMs: this.options.commandTimeoutMs,
-      maxBytes: this.options.commandMaxOutputBytes,
-      appSecret: () => this.options.config.appSecret,
-      signal: this.commandStop.signal,
-    });
+    const controller = new AbortController();
+    this.running.set(key, { controller, command: label });
+    let result;
+    try {
+      result = await runCommand(match.def, {
+        cwd: this.options.projectDir ?? dirname(dirname(this.options.stateDir)),
+        timeoutMs: this.options.commandTimeoutMs,
+        maxBytes: this.options.commandMaxOutputBytes,
+        appSecret: () => this.options.config.appSecret,
+        signal: controller.signal,
+      });
+    } finally { this.running.delete(key); }
     if (!this.active) return;
     let reply: string;
     if (result.ok) {
@@ -743,22 +784,28 @@ export class BotController {
     } catch (error) { this.onError(error); }
   }
 
-  private async execute(message: IncomingMessage): Promise<void> {
+  private async execute(original: IncomingMessage): Promise<void> {
     const { transport, workers } = this.options;
-    const key = conversationKey(message), abort = new AbortController();
-    this.running.set(key, abort);
-    const { signal } = abort;
+    const { id, userId, chatId, chatType = "p2p" } = original;
+    const groupId = chatType === "group" ? chatId : undefined;
+    const key = conversationKey(original), controller = new AbortController();
+    this.running.set(key, { controller });
+    const { signal } = controller;
+    let message = original;
     let handoffStarted = false;
 
     try {
-      if (transport.prepareMessage && (message.parentMessageId || message.resourceReferences?.length)) message = await transport.prepareMessage(message, signal);
-      signal.throwIfAborted();
-      if (!this.active) return;
+      if (transport.prepareMessage && (message.parentMessageId || message.resourceReferences?.length)) {
+        message = await transport.prepareMessage(message, signal);
+        await this.syncConfig();
+        signal.throwIfAborted();
+        if (!this.active || !this.isAllowed(userId, groupId)) return;
+      }
       if (message.unsupported === "empty_text") {
         if (!message.quotedText?.trim() && !message.attachments?.length) {
-          await transport.send(message.chatId, message.preparationWarning
+          await transport.send(chatId, message.preparationWarning
             ? "引用消息无法读取，请重新发送引用内容，或在 @ 后面写明要我做的事。"
-            : unsupportedNote(message), message.id);
+            : unsupportedNote(message), id);
           return;
         }
         message = { ...message, text: "", unsupported: undefined };
@@ -777,35 +824,36 @@ export class BotController {
         : "";
       const request = [message.text, quotedText, attachmentText, preparationWarning].filter(Boolean).join("\n\n");
       if (Buffer.byteLength(request) > MAX_PROMPT_BYTES) {
-        await transport.send(message.chatId, "消息及引用内容过长（最多 64,000 字节），请缩短内容或改用文件附件。", message.id);
+        await transport.send(chatId, "消息及引用内容过长（最多 64,000 字节），请缩短内容或改用文件附件。", id);
         return;
       }
       const worker = await workers.open(key);
+      await this.syncConfig();
       signal.throwIfAborted();
-      if (!this.active) return;
+      if (!this.active || !this.isAllowed(userId, groupId)) return;
       let channel = this.channels.get(key);
       if (!channel || channel.worker !== worker) {
         channel?.output.close();
-        channel = { worker, output: new ChatOutput(transport, message.chatId, this.options.streamInterval, this.onError) };
+        channel = { worker, output: new ChatOutput(transport, chatId, this.options.streamInterval, this.onError) };
         this.channels.set(key, channel);
       }
       const output = channel.output;
       handoffStarted = true;
       await worker.run(request, (event) => {
         if (this.active) output.receive(event);
-      }, signal, { userId: message.userId, chatType: message.chatType ?? "p2p", chatId: message.chatId });
+      }, signal, { userId, chatType, chatId });
       // Handoff is complete. Pi owns any model work and follow-up queue from here.
     } catch (error) {
-      if (!handoffStarted) this.undelivered?.push(message);
+      if (!handoffStarted) this.undelivered?.push(original);
       if (!signal.aborted) this.onError(error);
-      if (this.active && !signal.aborted) await transport.send(message.chatId,
-        "❌ 消息投递失败或状态不确定，请检查 Pi 会话。为避免重复执行，未自动重试。", message.id);
+      if (this.active && !signal.aborted) await transport.send(chatId,
+        "❌ 消息投递失败或状态不确定，请检查 Pi 会话。为避免重复执行，未自动重试。", id);
     } finally { this.running.delete(key); }
   }
 
   /** Wait for admitted handoffs and currently scheduled output writes, never model completion. */
   async drain(): Promise<void> {
-    await this.admission;
+    await this.admissionBarrier();
     await Promise.all([...this.users.values()].map((user) => user.tail));
     await Promise.all(this.controlReplies.values());
     await Promise.all([...this.channels.values()].map(({ output }) => output.drain()));
@@ -817,8 +865,7 @@ export class BotController {
     if (this.configReloadTimer) { clearTimeout(this.configReloadTimer); this.configReloadTimer = undefined; }
     this.configWatcher?.close();
     this.configWatcher = undefined;
-    this.commandStop.abort();
-    for (const abort of this.running.values()) abort.abort();
+    for (const { controller } of this.running.values()) controller.abort();
     for (const { output } of this.channels.values()) output.close();
     this.stopping = (async () => {
       // Stop inbound WS first. REST remains usable for final interruption notifications.
