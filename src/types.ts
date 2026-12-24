@@ -93,7 +93,13 @@ export interface PushTarget {
 export type Endpoint = { cwd: string; appId: string; token: string; socket: string; ownerToken: string };
 
 /** Worker-initiated request over the controller IPC socket. */
-export type WorkerRequest =
+export interface WorkspaceCommand {
+  args: string[];
+  userScopes?: string[];
+}
+
+export type WorkerRequest<Origin = { senderId: string }> =
+  | ({ action: "workspace" } & WorkspaceCommand & Origin)
   | { action: "push"; text: string }
   | { action: "send-file"; path: string; name?: string };
 export interface WorkerResponse { ok: boolean; text: string }
@@ -135,6 +141,7 @@ export interface ReplyStream {
 
 export interface BotTransport {
   readonly state?: string;
+  tenantToken?(): Promise<string>;
   /** onDisconnect signals terminal connection loss after startup, not SDK reconnect attempts. */
   start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void): Promise<void>;
   stop(): Promise<void>;

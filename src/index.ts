@@ -402,8 +402,8 @@ export default function larkBot(pi: ExtensionAPI): void {
           const workers = new HerdrWorkers({ cwd, stateDir, appId: config.appId, brand: config.brand,
             model: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
             thinkingLevel: pi.getThinkingLevel(),
-            onRequest: (key, request) => served
-              ? served.handleWorkerRequest(key, request)
+            onRequest: (key, request, signal) => served
+              ? served.handleWorkerRequest(key, request, signal)
               : Promise.resolve({ ok: false, text: "Lark 控制端尚未就绪。" }) });
           const instance = new BotController({ config, stateDir, transport, workers,
             defaultModel: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,

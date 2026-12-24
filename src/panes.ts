@@ -27,11 +27,18 @@ export interface HerdrWorkersOptions {
   /** Explicit child environment overrides, useful for isolated tests. Not written to argv. */
   env?: NodeJS.ProcessEnv;
   /** Serve a worker-initiated request. The key is the worker's own conversation key. */
-  onRequest?: (key: string, request: WorkerRequest) => Promise<WorkerResponse>;
+  onRequest?: (key: string, request: WorkerRequest, signal: AbortSignal) => Promise<WorkerResponse>;
 }
 
 /** A worker may only ask for these; it never supplies a chat ID of its own. */
-function parseRequest(message: any): WorkerRequest | undefined {
+function parseRequest(message: any, senderId?: string): WorkerRequest | undefined {
+  if (message.action === "workspace") {
+    const { args, userScopes } = message;
+    if (typeof senderId !== "string" || !senderId || !Array.isArray(args) || !args.length ||
+        !args.every(arg => typeof arg === "string") || Buffer.byteLength(JSON.stringify(args)) > 64_000 ||
+        (userScopes !== undefined && (!Array.isArray(userScopes) || !userScopes.every(s => typeof s === "string")))) return;
+    return { action: "workspace", senderId, args, userScopes };
+  }
   if (message.action === "push") {
     return typeof message.text === "string" && message.text && Buffer.byteLength(message.text) <= MAX_PUSH_BYTES
       ? { action: "push", text: message.text } : undefined;
@@ -106,6 +113,9 @@ class PaneWorker implements ConversationWorker {
   private closing?: Promise<void>;
   private rejectReady?: (error: Error) => void;
   private onEvent?: (event: WorkerEvent) => void;
+  // Only a controller-issued delivery can identify a sender in a shared chat.
+  private readonly senders = new Map<string, string>();
+  private readonly requests = new Map<string, AbortController>();
   private readonly deliveries = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
   constructor(private options: HerdrWorkersOptions, private userId: string) {
     this.sessionFile = sessionPath(options, userId);
@@ -220,12 +230,16 @@ class PaneWorker implements ConversationWorker {
   async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void> {
     signal?.throwIfAborted();
     this.onEvent = onEvent;
-    await this.deliver({ type: "prompt", text, sender });
+    await this.deliver({ type: "prompt", text, sender }, sender?.userId);
   }
   interrupt(): Promise<void> { return this.deliver({ type: "abort" }); }
-  private async deliver(payload: object): Promise<void> {
+  private async deliver(payload: object, senderId?: string): Promise<void> {
     if (!this.isConnected()) throw new Error("Pi worker is not connected");
     const id = randomBytes(12).toString("hex");
+    if (senderId) {
+      if (this.senders.size >= 256) this.senders.delete(this.senders.keys().next().value!);
+      this.senders.set(id, senderId);
+    }
     let timer: NodeJS.Timeout | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
@@ -235,9 +249,14 @@ class PaneWorker implements ConversationWorker {
           if (error) reject(new Error("Pi worker handoff failed; delivery is uncertain, not retried"));
         });
       });
+    } catch (error) {
+      this.senders.delete(id);
+      throw error;
     } finally { clearTimeout(timer); this.deliveries.delete(id); }
   }
   private handle(message: any): void {
+    if (message.type === "release") { this.senders.delete(message.id); return; }
+    if (message.type === "cancel") { this.requests.get(message.id)?.abort(); return; }
     if (message.type === "request") { void this.respond(message); return; }
     if (message.type === "accepted" || message.type === "rejected") {
       const pending = this.deliveries.get(message.id);
@@ -254,12 +273,16 @@ class PaneWorker implements ConversationWorker {
   }
   /** Requests run outside the prompt lifecycle: a worker may push long after its turn ended. */
   private async respond(message: any): Promise<void> {
-    if (typeof message.id !== "string" || !message.id) return;
+    if (typeof message.id !== "string" || !message.id || this.requests.has(message.id)) return;
+    const controller = new AbortController();
+    this.requests.set(message.id, controller);
     let response: WorkerResponse = { ok: false, text: "控制端不支持该请求。" };
     try {
-      const request = parseRequest(message);
-      if (request && this.options.onRequest) response = await this.options.onRequest(this.userId, request);
+      const request = parseRequest(message, this.senders.get(message.deliveryId));
+      if (request && this.options.onRequest) response = await this.options.onRequest(this.userId, request,
+        AbortSignal.any([controller.signal, this.abort.signal]));
     } catch { response = { ok: false, text: "控制端处理请求失败。" }; }
+    finally { this.requests.delete(message.id); }
     const socket = this.socket;
     if (socket && !socket.destroyed && !socket.writableEnded) {
       socket.write(`${JSON.stringify({ type: "response", id: message.id, ...response })}\n`, () => {});

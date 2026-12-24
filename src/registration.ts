@@ -47,11 +47,11 @@ export async function probeRegistrationDomain(config: Pick<RegisteredBot, "appId
   return undefined;
 }
 
-const OPEN_DOMAINS: Record<RegistrationBrand, string> = {
+export const OPEN_DOMAINS: Record<RegistrationBrand, string> = {
   feishu: "open.feishu.cn",
   lark: "open.larksuite.com",
 };
-const DOMAINS: Record<RegistrationBrand, string> = {
+export const DOMAINS: Record<RegistrationBrand, string> = {
   feishu: "accounts.feishu.cn",
   lark: "accounts.larksuite.com",
 };
@@ -69,13 +69,17 @@ const addons = {
   callbacks: { items: ["card.action.trigger"] },
 };
 
+export function scopeApplyUrl(config: Pick<RegisteredBot, "brand" | "appId">, scopes: string[]): string {
+  const params = new URLSearchParams({ clientID: config.appId, scopes: scopes.join(",") });
+  return `https://${OPEN_DOMAINS[config.brand]}/page/scope-apply?${params}`;
+}
+
 /** Official CLI's scope-apply page; the administrator still confirms the grants. */
 export function permissionInstructions(config: Pick<RegisteredBot, "brand" | "appId">, scopes = addons.scopes.tenant): string {
-  const host = config.brand === "lark" ? "open.larksuite.com" : "open.feishu.cn";
-  const params = new URLSearchParams({ clientID: config.appId, scopes: scopes.join(",") });
+  const host = OPEN_DOMAINS[config.brand];
   return [
     "Open this official page to apply for the required bot permissions (sign in as an app administrator):",
-    `https://${host}/page/scope-apply?${params}`,
+    scopeApplyUrl(config, scopes),
     "Confirm the requested permissions and complete any required approval/publication. This link does not grant permissions automatically.",
     `Enable the bot, long-connection event im.message.receive_v1 and callback card.action.trigger in https://${host}/app/${encodeURIComponent(config.appId)}/event`,
     "No user OAuth login is needed. Listening starts automatically after binding.",

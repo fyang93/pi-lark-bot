@@ -1,4 +1,6 @@
 import { runCommand } from "./command-runner.ts";
+import { Workspace } from "./workspace.ts";
+import { WorkspaceError } from "./oauth.ts";
 import { watch, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -255,6 +257,8 @@ export class BotController {
   private readonly rejected = new Set<string>();
   private admission: Promise<void> = Promise.resolve();
   private pendingBatch?: IncomingMessage[];
+  private readonly workspace = new Workspace();
+  private readonly workspaceCalls = new Map<AbortController, { key: string; senderId: string; groupId?: string }>();
   private readonly chats = new Map<string, string>();
   private readonly channels = new Map<string, { worker: ConversationWorker; output: ChatOutput }>();
   private get pushTarget(): PushTarget | undefined {
@@ -320,6 +324,13 @@ export class BotController {
   }
 
   private applyConfig(config: BotConfigV2, fingerprint: string): void {
+    const previous = this.options.config;
+    const changed = config.brand !== previous.brand || config.appSecret !== previous.appSecret;
+    if (changed) this.workspace.clear();
+    for (const [call, { senderId, groupId }] of this.workspaceCalls)
+      if (changed || !this.isAllowed(senderId, groupId, config)) call.abort();
+    for (const id of [previous.adminId, ...previous.allowlist])
+      if (id && !this.isAllowed(id, undefined, config)) this.workspace.forget(id);
     this.options.config = config;
     this.configFingerprint = fingerprint;
   }
@@ -569,6 +580,7 @@ export class BotController {
   private async interrupt(key: string): Promise<string> {
     const current = this.running.get(key), worker = this.liveChannel(key)?.worker;
     current?.controller.abort();
+    for (const [call, active] of this.workspaceCalls) if (active.key === key) call.abort();
     const command = current?.command ? `已请求停止自定义命令 ${current.command}。` : "";
     if (command && !worker?.interrupt) return command;
     if (!current && !worker) return "当前没有会话。";
@@ -616,6 +628,7 @@ export class BotController {
       if (value.arg || hasContext(message)) { this.controlReply(message, "用法：/new（请单独发送，不带参数、引用或附件。）"); return; }
       if (!workers.reset) throw new Error("当前 Pi 会话不支持重置历史。");
       await this.changeSession(key, message.chatId, workers.reset(key));
+      this.workspace.forget(key);
       await transport.send(message.chatId, "已开启新的 Pi 会话。", message.id);
       return;
     }
@@ -676,8 +689,28 @@ export class BotController {
   }
 
   /** A shared worker may send content, never change the destination or grants. */
-  async handleWorkerRequest(key: string, request: WorkerRequest): Promise<WorkerResponse> {
+  async handleWorkerRequest(key: string, request: WorkerRequest, signal = new AbortController().signal): Promise<WorkerResponse> {
     if (!this.active) return { ok: false, text: "Lark 机器人当前未在监听。" };
+    if (request.action === "workspace") {
+      const chat = this.chats.get(key), { config, transport } = this.options;
+      const group = key.startsWith("group:");
+      if (!chat || (group ? key !== "group:" + chat : key !== request.senderId))
+        return { ok: false, text: "工作区身份与当前会话不匹配。" };
+      const call = new AbortController();
+      const groupId = group ? chat : undefined;
+      const active = AbortSignal.any([signal, call.signal]);
+      const check = async () => {
+        await this.syncConfig();
+        active.throwIfAborted();
+        const current = this.options.config;
+        if (!this.active || this.chats.get(key) !== chat || config.appSecret !== current.appSecret ||
+            config.brand !== current.brand || !this.isAllowed(request.senderId, groupId))
+          throw new WorkspaceError("会话或权限已变化，请重新发起任务。");
+      };
+      this.workspaceCalls.set(call, { key, senderId: request.senderId, groupId });
+      try { return await this.workspace.run(config, transport, key, chat, request, check, active); }
+      finally { this.workspaceCalls.delete(call); }
+    }
     if (request.action === "push") return this.push(request.text);
     if (request.action === "send-file") {
       const chat = this.chats.get(key);
@@ -865,6 +898,8 @@ export class BotController {
     if (this.configReloadTimer) { clearTimeout(this.configReloadTimer); this.configReloadTimer = undefined; }
     this.configWatcher?.close();
     this.configWatcher = undefined;
+    this.workspace.clear();
+    for (const call of this.workspaceCalls.keys()) call.abort();
     for (const { controller } of this.running.values()) controller.abort();
     for (const { output } of this.channels.values()) output.close();
     this.stopping = (async () => {

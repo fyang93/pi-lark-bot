@@ -138,6 +138,10 @@ export class LarkTransport implements BotTransport {
     this.close();
   }
 
+  tenantToken(): Promise<string> {
+    return this.client.tokenManager.getTenantAccessToken();
+  }
+
   async send(chatId: string, text: string, replyTo?: string): Promise<string> {
     return this.sendCard(chatId, card(text), replyTo);
   }

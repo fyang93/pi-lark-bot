@@ -1,5 +1,6 @@
 import { createConnection, type Socket } from "node:net";
 import { randomBytes } from "node:crypto";
+import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerPushTools } from "./push-tools.ts";
 import { botBadge, MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
@@ -40,15 +41,26 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   const send = (message: object): void => {
     if (socket && !socket.destroyed && !socket.writableEnded) socket.write(`${JSON.stringify(message)}\n`);
   };
-  const request = (payload: WorkerRequest): Promise<WorkerResponse> => new Promise((resolve) => {
+  let deliveryId: string | undefined;
+  const release = () => {
+    if (deliveryId) send({ type: "release", id: deliveryId });
+    deliveryId = undefined;
+  };
+  const request = (payload: WorkerRequest<{ deliveryId: string }>, signal?: AbortSignal): Promise<WorkerResponse> => new Promise((resolve) => {
     if (stopping || !socket || socket.destroyed || socket.writableEnded) {
       resolve({ ok: false, text: "与 Lark 控制端的连接不可用。" }); return;
     }
     const id = randomBytes(12).toString("hex");
-    const timer = setTimeout(() => {
-      requests.delete(id); resolve({ ok: false, text: "Lark 控制端超时未响应。" });
-    }, REQUEST_TIMEOUT_MS);
-    requests.set(id, (response) => { clearTimeout(timer); resolve(response); });
+    const cancel = () => {
+      send({ type: "cancel", id });
+      requests.get(id)?.({ ok: false, text: signal?.aborted ? "已中断。" : "Lark 控制端超时未响应。" });
+      requests.delete(id);
+    };
+    const timer = setTimeout(cancel, payload.action === "workspace" ? 600_000 : REQUEST_TIMEOUT_MS);
+    requests.set(id, (response) => {
+      clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
+    });
+    signal?.addEventListener("abort", cancel, { once: true });
     send({ type: "request", id, ...payload });
   });
   const cleanup = (): void => {
@@ -115,7 +127,8 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         const content = message.sender
           ? `[Lark sender: ${JSON.stringify(message.sender)}]\n${message.text}`
           : message.text;
-        pi.sendMessage({ customType: "lark_input", content, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+        pi.sendMessage({ customType: "lark_input", content, display: true,
+          ...(message.sender ? { details: { deliveryId: message.id } } : {}) }, { triggerTurn: true, deliverAs: "followUp" });
         // Only confirms handoff to Pi, never model completion. Do not retry an
         // uncertain delivery: Pi may have already queued or executed it.
         send({ type: "accepted", id: message.id });
@@ -123,6 +136,22 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     }
   };
 
+  if (socketPath) pi.registerTool({
+    name: "lark",
+    label: "Lark Workspace",
+    description: "Feishu/Lark CLI argv (without lark-cli). Discover via --help, schema or skills read. Default bot; userScopes requests minimal personal OAuth scopes in DM.",
+    parameters: Type.Object({
+      args: Type.Array(Type.String(), { minItems: 1 }),
+      userScopes: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 12 })),
+    }),
+    execute: async (_id, { args, userScopes }, signal) => {
+      signal?.throwIfAborted();
+      if (!forwardReply || !deliveryId) throw new Error("工作区工具仅可用于当前飞书消息。");
+      const response = await request({ action: "workspace", deliveryId, args, userScopes }, signal);
+      if (!response.ok) throw new Error(response.text);
+      return { content: [{ type: "text", text: response.text }], details: {} };
+    },
+  });
   if (socketPath) registerPushTools(pi, {
     push: (value) => request({ action: "push", text: value }),
     sendFile: (path, name) => request({ action: "send-file", path, name }),
@@ -162,6 +191,9 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         discardText();
         if (outputOpen) emit({ type: "done", text: "本次回复已结束。" });
       }
+      release();
+      if (remote && event.message.role === "custom")
+        deliveryId = (event.message.details as { deliveryId?: string } | undefined)?.deliveryId;
       forwardReply = remote;
       text = "";
     }
@@ -203,6 +235,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   pi.on("tool_execution_start", (event) => emit({ type: "progress", text: `正在调用工具：${event.toolName}` }));
   pi.on("tool_execution_end", (event) => emit({ type: "progress", text: `${event.isError ? "工具执行失败" : "工具执行完成"}：${event.toolName}` }));
   pi.on("agent_settled", () => {
+    release();
     if (pendingEnd) finishPending();
     else if (outputOpen || queuedText !== undefined) emit({ type: "done", text: text || "当前回合已结束。" });
     initialLarkBatch = false;
