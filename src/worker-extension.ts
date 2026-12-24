@@ -6,10 +6,26 @@ import { botBadge, MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type 
 
 const MAX_FRAME_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
-function textFrom(message: any): string {
-  if (typeof message?.content === "string") return message.content;
-  if (!Array.isArray(message?.content)) return "";
-  return message.content.filter((part: any) => part?.type === "text" && typeof part.text === "string").map((part: any) => part.text).join("");
+
+function isCommentary(signature: unknown): boolean {
+  if (typeof signature !== "string" || !signature.startsWith("{")) return false;
+  try {
+    const meta = JSON.parse(signature);
+    return meta.v === 1 && typeof meta.id === "string" && meta.phase === "commentary";
+  } catch { return false; }
+}
+
+function textFrom(message: { content: unknown }, commentary?: string[]): string {
+  if (typeof message.content === "string") return message.content;
+  if (!Array.isArray(message.content)) return "";
+  let body = "";
+  for (const part of message.content) {
+    if (part?.type !== "text" || typeof part.text !== "string") continue;
+    if (commentary && isCommentary(part.textSignature)) {
+      if (part.text.trim()) commentary.push(part.text);
+    } else body += part.text;
+  }
+  return body;
 }
 
 /** A chat-bound bridge, not a task scheduler. Pi owns execution and follow-up queuing. */
@@ -134,8 +150,13 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   });
   pi.on("message_end", (event) => {
     if (event.message.role !== "assistant") return;
-    text = textFrom(event.message);
     const reason = event.message.stopReason;
+    // Pi may only attach the phase at the end of a streamed block. Close its
+    // bubble exactly once, not the turn: later progress opens the next card.
+    const commentary: string[] = [];
+    text = textFrom(event.message, reason === "aborted" || reason === "error" ? undefined : commentary);
+    for (const note of commentary) emit({ type: "done", text: note });
+    if (commentary.length && !text.trim()) return;
     if (reason === "toolUse") { emit({ type: "text", text }); return; }
     emit({ type: "done", text: reason === "aborted" ? "⏹ 已停止当前回合。" : text || (reason === "error" ? "Pi 回合执行失败。" : "（没有文本回复）"), error: reason === "error" });
   });

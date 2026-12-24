@@ -2,7 +2,7 @@ import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@eare
 import { join } from "node:path";
 import { realpath } from "node:fs/promises";
 import { lstatSync, watch, type FSWatcher } from "node:fs";
-import { acquireLock, inspectLock, loadConfig, loadPushTarget, prepareState, resolveStateDir, saveCredentials, STATE_DIR_NAME, StateMigrationError, updateConfig } from "./storage.ts";
+import { acquireLock, inspectLock, loadConfig, loadPushTarget, prepareState, saveCredentials, STATE_DIR_NAME, updateConfig } from "./storage.ts";
 import { botBadge } from "./types.ts";
 import type { BotController } from "./controller.ts";
 import { registerPushTools } from "./push-tools.ts";
@@ -221,13 +221,13 @@ export default function larkBot(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui" || !ctx.isProjectTrusted() || !inHerdr() || shuttingDown) return;
     try {
       const cwd = await realpath(ctx.cwd);
-      const stateDir = await resolveStateDir(cwd, CONFIG_DIR_NAME);
+      const stateDir = join(cwd, CONFIG_DIR_NAME, STATE_DIR_NAME);
       if (shuttingDown) return;
       watchConfig(ctx, cwd, stateDir);
       if (started?.cwd === cwd || (statusCwd === cwd && (missingPermissions || peerStatus))) refreshBadge(ctx);
       await restore(ctx, cwd, stateDir);
-    } catch (error) {
-      ctx.ui.notify(error instanceof StateMigrationError ? error.message : "无法恢复 Lark 机器人，请执行 /reload 重试。", "error");
+    } catch {
+      ctx.ui.notify("无法恢复 Lark 机器人，请执行 /reload 重试。", "error");
     }
   });
   // Every local Pi exposes the tool; non-owners send through the sole owner's
@@ -275,7 +275,7 @@ export default function larkBot(pi: ExtensionAPI): void {
       try {
         if (stopInFlight) await stopInFlight.catch(() => {});
         const cwd = await realpath(ctx.cwd);
-        const stateDir = command === "link" ? await prepareState(cwd, CONFIG_DIR_NAME) : await resolveStateDir(cwd, CONFIG_DIR_NAME);
+        const stateDir = command === "link" ? await prepareState(cwd, CONFIG_DIR_NAME) : join(cwd, CONFIG_DIR_NAME, STATE_DIR_NAME);
         if (controller && !controller.status.active) await stop(controller).catch(() => {});
         if (!command && !automatic) {
           const config = await loadConfig(stateDir), status = controller?.status;

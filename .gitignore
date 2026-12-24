@@ -1,5 +1,4 @@
 node_modules/
 .pi/lark/
-.pi/lark-bot/
 *.tgz
 coverage/
