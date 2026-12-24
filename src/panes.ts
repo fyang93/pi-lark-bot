@@ -115,7 +115,7 @@ class PaneWorker implements ConversationWorker {
   private onEvent?: (event: WorkerEvent) => void;
   // Only a controller-issued delivery can identify a sender in a shared chat.
   private readonly senders = new Map<string, string>();
-  private readonly requests = new Map<string, AbortController>();
+  private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
   private readonly deliveries = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
   constructor(private options: HerdrWorkersOptions, private userId: string) {
     this.sessionFile = sessionPath(options, userId);
@@ -255,8 +255,14 @@ class PaneWorker implements ConversationWorker {
     } finally { clearTimeout(timer); this.deliveries.delete(id); }
   }
   private handle(message: any): void {
-    if (message.type === "release") { this.senders.delete(message.id); return; }
-    if (message.type === "cancel") { this.requests.get(message.id)?.abort(); return; }
+    if (message.type === "release") {
+      if (this.senders.delete(message.id)) {
+        for (const request of this.requests.values())
+          if (request.deliveryId === message.id) request.controller.abort();
+      }
+      return;
+    }
+    if (message.type === "cancel") { this.requests.get(message.id)?.controller.abort(); return; }
     if (message.type === "request") { void this.respond(message); return; }
     if (message.type === "accepted" || message.type === "rejected") {
       const pending = this.deliveries.get(message.id);
@@ -275,7 +281,7 @@ class PaneWorker implements ConversationWorker {
   private async respond(message: any): Promise<void> {
     if (typeof message.id !== "string" || !message.id || this.requests.has(message.id)) return;
     const controller = new AbortController();
-    this.requests.set(message.id, controller);
+    this.requests.set(message.id, { controller, deliveryId: message.action === "workspace" ? message.deliveryId : undefined });
     let response: WorkerResponse = { ok: false, text: "控制端不支持该请求。" };
     try {
       const request = parseRequest(message, this.senders.get(message.deliveryId));

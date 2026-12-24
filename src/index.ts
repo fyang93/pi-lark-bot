@@ -423,7 +423,7 @@ export default function larkBot(pi: ExtensionAPI): void {
               });
             },
           });
-          transport.setCardActionHandler((messageId, chatId, operatorId, value) => instance.handleModelCardAction(messageId, chatId, operatorId, value));
+          transport.setCardActionHandler((messageId, chatId, operatorId, value) => instance.handleCardAction(messageId, chatId, operatorId, value));
           served = instance;
           controller = instance;
           peerStatus = undefined;

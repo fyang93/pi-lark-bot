@@ -57,7 +57,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       requests.get(id)?.({ ok: false, text: signal?.aborted ? "已中断。" : "Lark 控制端超时未响应。" });
       requests.delete(id);
     };
-    const timer = setTimeout(cancel, payload.action === "workspace" ? 18 * 60_000 : REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(cancel, payload.action === "workspace" ? 24 * 60_000 : REQUEST_TIMEOUT_MS);
     requests.set(id, (response) => {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
     });
@@ -141,7 +141,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   if (socketPath) pi.registerTool({
     name: "lark",
     label: "Lark Workspace",
-    description: "Lark CLI argv; discover via --help, schema or skills read. Default bot. For personal data use minimal userScopes in DM, not --as. Primary +agenda uses personal OAuth.",
+    description: "Lark CLI argv; discover via --help, schema or skills read. Default bot. For personal data use minimal userScopes in DM, not --as. Primary +agenda uses personal OAuth. Single-file drive +delete waits for the sender’s card confirmation.",
     parameters: Type.Object({
       args: Type.Array(Type.String(), { minItems: 1 }),
       userScopes: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 12 })),

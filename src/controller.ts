@@ -610,6 +610,7 @@ export class BotController {
   }
 
   private async changeSession(key: string, chatId: string, change: Promise<void>): Promise<void> {
+    for (const [call, active] of this.workspaceCalls) if (active.key === key) call.abort();
     try { await change; }
     catch (error) {
       // The pane may have closed before a history write failed. Keep the picker for retry.
@@ -663,10 +664,11 @@ export class BotController {
     return model;
   }
 
-  /** Handle a card callback only when it belongs to a model picker we created. */
-  async handleModelCardAction(messageId: string, chatId: string, operatorId: string | undefined, value: unknown): Promise<void> {
+  /** Bind every callback to the original card and authenticated operator. */
+  async handleCardAction(messageId: string, chatId: string, operatorId: string | undefined, value: unknown): Promise<void> {
     await this.admissionBarrier();
     if (this.active) await this.syncConfig();
+    if (!this.active || this.workspace.approvals.handle(messageId, chatId, operatorId, value)) return;
     const card = this.modelCards.get(chatId), action = parseModelCardAction(value);
     if (!card || !action || card.messageId !== messageId || card.ownerId && card.ownerId !== operatorId ||
       !operatorId || !this.active || !this.isAllowed(operatorId, card.ownerId ? undefined : chatId)) return;

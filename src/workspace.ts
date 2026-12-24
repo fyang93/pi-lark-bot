@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { ApprovalCards } from "./approval.ts";
+import { deletionTarget, deleteScopes, fileTitle, deleteConfirmed } from "./drive-delete.ts";
 import { access, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,7 +40,7 @@ async function installCli(): Promise<string> {
 
 class InvalidGrant extends WorkspaceError {}
 
-const highRisk = "聊天中不支持需要二次确认的高风险操作，未执行。";
+const highRisk = "此高风险操作不支持聊天确认，未执行。删除单个文件请使用 drive +delete。";
 
 function cliFailure(stderr: string, config: BotConfig, user: boolean, partial?: string): WorkspaceError {
   // Progress and timezone warnings can precede the final (possibly multiline) JSON envelope.
@@ -100,7 +102,9 @@ async function execute(file: string, args: string[], config: BotConfig, token: s
     };
     const clean = (text: string) => token ? text.replaceAll(token, "[REDACTED]").replaceAll(config.appSecret, "[REDACTED]") : text;
     try {
-      const { stdout } = await exec(file, args, { env, cwd: output ?? home, signal, timeout: 60_000, maxBuffer: 64_000 });
+      // +delete polls async tasks up to 30 times, with 58 seconds of sleep alone.
+      const timeout = args[0] === "drive" && args[1] === "+delete" && args.includes("--yes") ? 180_000 : 60_000;
+      const { stdout } = await exec(file, args, { env, cwd: output ?? home, signal, timeout, maxBuffer: 64_000 });
       if (output && (await readdir(output)).length) {
         const text = clean(stdout.trimEnd()) + "\n下载目录：" + output;
         output = undefined; // Retain only completed downloads; never retain the CLI home.
@@ -108,7 +112,9 @@ async function execute(file: string, args: string[], config: BotConfig, token: s
       }
       return clean(stdout);
     } catch (error) {
-      const { stdout, stderr, code } = error as { stdout?: string; stderr?: string; code?: number | string };
+      const { stdout, stderr, code, killed } = error as { stdout?: string; stderr?: string; code?: number | string; killed?: boolean };
+      if (killed && args.includes("--yes"))
+        throw new WorkspaceError("删除可能已提交，等待结果超时。请先核对文件状态，勿重复执行。");
       if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
         throw new WorkspaceError("输出过大，请缩小查询范围（如指定 schema 的具体方法或用 --jq 过滤）；写操作请先核对结果，勿重复执行。");
       if (code === 10) throw new WorkspaceError(highRisk);
@@ -122,6 +128,7 @@ async function execute(file: string, args: string[], config: BotConfig, token: s
 
 /** One per controller. No refresh token, personal CLI profile or worker-supplied destination. */
 export class Workspace {
+  readonly approvals = new ApprovalCards();
   private readonly downloads: string;
   private readonly grants = new Map<string, Map<string, UserGrant & { expiry: NodeJS.Timeout }>>();
   private readonly authorizing = new Set<string>();
@@ -136,20 +143,24 @@ export class Workspace {
   clear() { for (const key of this.grants.keys()) this.forget(key); }
 
   async run(
-    config: BotConfig, transport: BotTransport, key: string, chat: string, { args, userScopes: explicitScopes }: WorkspaceCommand,
+    config: BotConfig, transport: BotTransport, key: string, chat: string,
+    { args, userScopes: explicitScopes, senderId }: WorkspaceCommand & { senderId: string },
     check: () => Promise<void>, signal: AbortSignal,
   ): Promise<WorkerResponse> {
     try {
-      if (args.some(arg => /^--yes(=|$)/.test(arg))) throw new WorkspaceError(highRisk);
+      const discovery = ["skills", "schema", "--help"].includes(args[0]) || args.includes("--help") || args.includes("-h");
       if (args.some(arg => /^--as(=|$)/.test(arg)))
         throw new WorkspaceError("请移除 --as。私聊个人数据请用 userScopes 指定最小权限，使用 schema 查询（如 calendar.events.instance_view）。");
+      const target = !discovery && args[0] === "drive" && args[1] === "+delete" && !args.includes("--dry-run")
+        ? deletionTarget(args) : undefined;
+      if (!target && args.some(arg => /^--yes(=|$)/.test(arg))) throw new WorkspaceError(highRisk);
       if (!domains.has(args[0]) || args.some(arg => /^--profile(=|$)/.test(arg) || arg.includes("\0")))
         throw new WorkspaceError("仅支持工作区命令、--help、schema 和 skills，不传 --profile。");
-      const discovery = ["skills", "schema", "--help"].includes(args[0]) || args.includes("--help") || args.includes("-h");
-      const userScopes = explicitScopes ?? (!discovery && primaryAgenda(args) ? ["calendar:calendar.event:read"] : undefined);
+      const userScopes = target && explicitScopes ? deleteScopes :
+        explicitScopes ?? (!discovery && primaryAgenda(args) ? ["calendar:calendar.event:read"] : undefined);
       const user = userScopes !== undefined;
       if (user && key.startsWith("group:")) throw new WorkspaceError("个人身份仅限已授权的私聊，请私聊机器人。");
-      if (user && (!userScopes.length || userScopes.length > 12 || !userScopes.every(validScope)))
+      if (explicitScopes && (!explicitScopes.length || explicitScopes.length > 12 || !explicitScopes.every(validScope)))
         throw new WorkspaceError("请通过 schema 查询并指定当前任务所需的最小 userScopes。");
       await check();
       const file = await (installing ??= installCli().finally(() => { installing = undefined; }))
@@ -186,9 +197,19 @@ export class Workspace {
         token = grant.token;
       } else token = await transport.tenantToken?.();
       if (!token) throw new WorkspaceError("无法获得机器人凭证，请检查应用状态后重试。");
-      await check();
-      const text = await execute(file, args, config, token, user, signal, this.downloads);
-      await check();
+      const run = async (argv: string[]) => {
+        await check();
+        const text = await execute(file, argv, config, token, user, signal, this.downloads);
+        await check();
+        return text;
+      };
+      if (!target) return { ok: true, text: await run(args) };
+      const title = await fileTitle(run, target);
+      const label = title.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 200);
+      const text = await this.approvals.run(transport, {
+        chat, sender: senderId, title: "确认删除飞书文件？", button: "确认删除",
+        details: `文件：${label}\n类型：${target.type}\nID：${target.token}\n执行身份：${user ? "你的个人账号" : "机器人"}`,
+      }, signal, () => deleteConfirmed(run, target, title));
       return { ok: true, text };
     } catch (error) {
       if (error instanceof InvalidGrant) this.forget(key);
