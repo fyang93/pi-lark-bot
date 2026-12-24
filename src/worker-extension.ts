@@ -5,6 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { registerPushTools } from "./push-tools.ts";
 import { botBadge, MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 
+const inputType = "lark";
 const MAX_FRAME_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -124,11 +125,12 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       }
       try {
         // Carry the sender with each queued input, never as mutable chat-wide state.
-        const content = message.sender
-          ? `[Lark sender: ${JSON.stringify(message.sender)}]\n${message.text}`
+        const { sender } = message;
+        const content = sender
+          ? `From \`${sender.userId}\` · ${sender.chatType === "group" ? "Group" : "DM"} \`${sender.chatId}\`\n\n${message.text}`
           : message.text;
-        pi.sendMessage({ customType: "lark_input", content, display: true,
-          ...(message.sender ? { details: { deliveryId: message.id } } : {}) }, { triggerTurn: true, deliverAs: "followUp" });
+        pi.sendMessage({ customType: inputType, content, display: true,
+          ...(sender ? { details: { deliveryId: message.id } } : {}) }, { triggerTurn: true, deliverAs: "followUp" });
         // Only confirms handoff to Pi, never model completion. Do not retry an
         // uncertain delivery: Pi may have already queued or executed it.
         send({ type: "accepted", id: message.id });
@@ -178,12 +180,12 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     pendingEnd = undefined;
   };
   pi.on("before_agent_start", event => {
-    initialLarkBatch = event.messageType === "custom" && event.message.customType === "lark_input";
+    initialLarkBatch = event.messageType === "custom" && event.message.customType === inputType;
   });
   pi.on("message_start", (event) => {
     // Pi emits inputs here when consumed, not when queued.
     if (event.message.role === "user" || event.message.role === "custom") {
-      const remote = event.message.role === "custom" && event.message.customType === "lark_input";
+      const remote = event.message.role === "custom" && event.message.customType === inputType;
       if (!remote && event.message.role === "custom" && initialLarkBatch && forwardReply) return;
       finishPending();
       if (!remote) {
