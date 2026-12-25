@@ -19,7 +19,9 @@
     "src",
     "SETUP.md",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "assets",
+    "README.zh.md"
   ],
   "pi": {
     "extensions": [
