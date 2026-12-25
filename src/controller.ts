@@ -721,7 +721,11 @@ export class BotController {
       try {
         if (!adminDM) return await this.workspace.run(config, transport, key, chat, request, check, active);
         await check();
-        if (request.preview !== undefined) {
+        if (request.replyText !== undefined) {
+          // Return to the checked conversation, never the mutable push target
+          // or the card for a newer turn.
+          await transport.send(chat, request.replyText);
+        } else if (request.preview !== undefined) {
           await this.approvals.run(transport, {
             chat, sender: request.senderId, title: "确认本次操作", details: request.preview, button: "允许一次",
           }, active, async () => {
@@ -904,7 +908,8 @@ export class BotController {
       handoffStarted = true;
       await worker.run(request, (event) => {
         if (this.active) output.receive(event);
-      }, signal, { userId, chatType, chatId });
+      }, signal, { userId, chatType, chatId }, original.mergedForward || original.unsupported
+        ? "" : original.commandText ?? original.text);
       // Handoff is complete. Pi owns any model work and follow-up queue from here.
     } catch (error) {
       if (!handoffStarted) this.undelivered?.push(original);

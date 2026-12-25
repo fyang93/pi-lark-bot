@@ -1,3 +1,7 @@
+## [0.6.0]
+
+- Compatible extensions can deliver a single delayed result to the originating admin DM without a push target, sharing local prompts, or restoring sender permissions.
+
 ## [0.4.1]
 
 - 语音消息直接作为音频附件交给 Pi，不再读取 `PI_LARK_TRANSCRIBE` 或调用外部转写程序。

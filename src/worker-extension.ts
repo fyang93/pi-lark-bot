@@ -8,7 +8,7 @@ import { botBadge, MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type 
 const inputType = "lark";
 const MAX_FRAME_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
-type ResumeRequest = { action: "resume"; token: string };
+type ResumeRequest = { action: "resume"; token: string; text?: string };
 
 function replyToken(message: { details?: unknown }): string | undefined {
   const token = (message.details as { larkReply?: unknown } | undefined)?.larkReply;
@@ -49,9 +49,12 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (socket && !socket.destroyed && !socket.writableEnded) socket.write(`${JSON.stringify(message)}\n`);
   };
   let deliveryId: string | undefined;
+  let activeInput: string | undefined;
+  let continuations = new AbortController();
   let inputRevision = 0;
   const release = () => {
     inputRevision++;
+    activeInput = undefined;
     if (deliveryId) send({ type: "release", id: deliveryId });
     deliveryId = undefined;
   };
@@ -72,12 +75,10 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
     });
     signal?.addEventListener("abort", cancel, { once: true });
-    // A worker opened by an older controller uses its original wire name.
-    const action = payload.action === "admin-dm" && process.env.PI_LARK_PEER === "1" ? "peer" : payload.action;
-    send({ type: "request", id, ...payload, action });
+    send({ type: "request", id, ...payload });
   });
   const cleanup = (): void => {
-    stopping = true; clearTimeout(textTimer); queuedText = undefined;
+    stopping = true; continuations.abort(); clearTimeout(textTimer); queuedText = undefined;
     for (const resolve of requests.values()) resolve({ ok: false, text: "Lark 会话正在关闭。" });
     requests.clear();
   };
@@ -128,6 +129,8 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       if (!ctx || typeof message?.id !== "string" || !message.id) { socket?.destroy(); return; }
       if (message.type === "abort") {
         // This is Pi's abort, not cancellation of a Lark-owned job/queue.
+        continuations.abort();
+        continuations = new AbortController();
         release();
         try { ctx.abort(); send({ type: "accepted", id: message.id }); }
         catch { send({ type: "rejected", id: message.id }); }
@@ -143,7 +146,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
           ? `From \`${sender.userId}\` · ${sender.chatType === "group" ? "Group" : "DM"} \`${sender.chatId}\`\n\n${message.text}`
           : message.text;
         pi.sendMessage({ customType: inputType, content, display: true,
-          ...(sender ? { details: { deliveryId: message.id } } : {}) }, { triggerTurn: true, deliverAs: "followUp" });
+          ...(sender ? { details: { deliveryId: message.id, userText: message.userText } } : {}) }, { triggerTurn: true, deliverAs: "followUp" });
         // Only confirms handoff to Pi, never model completion. Do not retry an
         // uncertain delivery: Pi may have already queued or executed it.
         send({ type: "accepted", id: message.id });
@@ -177,7 +180,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (!socketPath || !runId || !token) {
       ctx.ui.notify("Lark 会话未配置本机通信连接，请重新打开会话。", "error"); ctx.shutdown(); return;
     }
-    if (process.env.PI_LARK_ADMIN_DM === "1" || process.env.PI_LARK_PEER === "1") {
+    if (process.env.PI_LARK_ADMIN_DM === "1") {
       const authorize = async (preview?: string, signal?: AbortSignal) => {
         signal?.throwIfAborted();
         const id = deliveryId;
@@ -195,9 +198,39 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         send({ type: "defer", id, deliveryId });
         return id;
       };
-      const bridge = { ctx: eventCtx, authorize, captureReply };
-      pi.events.emit("pi-lark:admin-dm", bridge);
-      pi.events.emit("pi-lark:peer", bridge); // Existing consumer, until it adopts the generic event.
+      pi.events.emit("pi-lark:admin-dm", { ctx: eventCtx, authorize, captureReply });
+      // Generic session entrance. Bind the request before any asynchronous
+      // authorization. A deferred sink never inherits tool or sender rights.
+      pi.events.emit("pi:session-entry", {
+        ctx: eventCtx,
+        current() {
+          const revision = inputRevision;
+          const input = activeInput;
+          if (input === undefined || !forwardReply || !deliveryId) throw Error("仅可在当前管理员私聊中使用。");
+          function check() {
+            if (revision !== inputRevision || stopping || !forwardReply || !deliveryId)
+              throw Error("当前私聊回合已结束。");
+          }
+          return {
+            input, signal: continuations.signal,
+            async authorize(preview?: string, signal?: AbortSignal) {
+              check();
+              await authorize(preview, signal);
+              check();
+            },
+            defer() {
+              check();
+              const token = captureReply();
+              if (!token) throw Error("当前私聊回合已结束。");
+              return async (text: string, signal: AbortSignal) => {
+                signal.throwIfAborted();
+                const result = await request({ action: "resume", token, text }, signal);
+                if (!result.ok) throw Error(result.text);
+              };
+            },
+          };
+        },
+      });
     }
     socket = createConnection(socketPath); socket.setEncoding("utf8");
     socket.on("connect", () => { send({ type: "hello", runId, token }); send({ type: "ready" }); });
@@ -231,8 +264,12 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
         if (outputOpen) emit({ type: "done", text: "本次回复已结束。" });
       }
       release();
-      if (direct && event.message.role === "custom")
+      if (direct && event.message.role === "custom") {
         deliveryId = (event.message.details as { deliveryId?: string } | undefined)?.deliveryId;
+        // Never reconstruct authorization from rendered text, quoted posts or file names.
+        const userText = (event.message.details as { userText?: unknown } | undefined)?.userText;
+        activeInput = typeof userText === "string" ? userText : "";
+      }
       forwardReply = direct;
       text = "";
       if (token) {

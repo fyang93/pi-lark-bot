@@ -100,7 +100,7 @@ export interface WorkspaceCommand {
 }
 
 export type WorkerRequest<Origin = { senderId: string; chatId?: string }> =
-  | ({ action: "admin-dm"; preview?: string } & Origin)
+  | ({ action: "admin-dm"; preview?: string; replyText?: string } & Origin)
   | ({ action: "workspace" } & WorkspaceCommand & Origin)
   | { action: "push"; text: string }
   | { action: "send-file"; path: string; name?: string };
@@ -117,7 +117,7 @@ export type Sender = Pick<IncomingMessage, "userId" | "chatId" | "chatType">;
 export interface ConversationWorker {
   isConnected?(): boolean;
   /** Resolves on Pi handoff, not completion. The sink receives chat-wide output until replaced/closed. */
-  run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void>;
+  run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender, userText?: string): Promise<void>;
   /** Abort the current Pi operation without opening a new pane. */
   interrupt?(): Promise<void>;
   close(): Promise<void>;

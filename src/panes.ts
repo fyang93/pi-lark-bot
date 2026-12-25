@@ -185,7 +185,7 @@ class PaneWorker implements ConversationWorker {
     for (const key of Object.keys(childEnv)) {
       if (key.startsWith("PI_SUBAGENT_") || key.startsWith("PI_LARK_") || ["PI_SESSION_ID", "PI_SESSION_FILE"].includes(key)) delete childEnv[key];
     }
-    Object.assign(childEnv, { PI_LARK_WORKER: "1", PI_LARK_BRAND: this.options.brand ?? "lark", PI_LARK_SOCKET: socketPath, PI_LARK_RUN_ID: runId, PI_LARK_TOKEN: token });
+    Object.assign(childEnv, { PI_SESSION_ENTRY: "managed", PI_LARK_WORKER: "1", PI_LARK_BRAND: this.options.brand ?? "lark", PI_LARK_SOCKET: socketPath, PI_LARK_RUN_ID: runId, PI_LARK_TOKEN: token });
     if (this.options.adminId === this.userId) childEnv.PI_LARK_ADMIN_DM = "1";
     const extension = this.options.workerExtensionPath ?? fileURLToPath(new URL("./worker-extension.ts", import.meta.url));
     const args = ["--session", this.sessionFile, "-e", extension];
@@ -238,10 +238,10 @@ class PaneWorker implements ConversationWorker {
     });
   }
 
-  async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void> {
+  async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender, userText?: string): Promise<void> {
     signal?.throwIfAborted();
     this.onEvent = onEvent;
-    await this.deliver({ type: "prompt", text, sender }, sender);
+    await this.deliver({ type: "prompt", text, sender, userText }, sender);
   }
   interrupt(): Promise<void> {
     this.replies.clear();
@@ -311,7 +311,15 @@ class PaneWorker implements ConversationWorker {
         const grant = this.replies.get(message.token);
         // Consume before awaiting the controller's live identity/permission check.
         this.replies.delete(message.token);
-        if (grant && Date.now() < grant.until) request = parseRequest({ action: "admin-dm" }, grant.sender);
+        if (grant && Date.now() < grant.until) {
+          const origin = parseRequest({ action: "admin-dm" }, grant.sender);
+          if (origin?.action === "admin-dm") {
+            // Only a deferred, single-use return path may supply final text.
+            if (message.text === undefined) request = origin;
+            else if (typeof message.text === "string" && message.text.trim() && message.text.length <= 8000)
+              request = { ...origin, replyText: message.text };
+          }
+        }
       } else {
         request = parseRequest(message, this.senders.get(message.deliveryId));
       }
