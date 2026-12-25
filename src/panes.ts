@@ -34,11 +34,11 @@ export interface HerdrWorkersOptions {
 /** A worker may only ask for these; it never supplies a chat ID of its own. */
 function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined {
   const senderId = sender?.userId;
-  if (message.action === "peer") {
+  if (message.action === "admin-dm") {
     const { preview } = message;
     if (!senderId || sender?.chatType !== "p2p" ||
         (preview !== undefined && (typeof preview !== "string" || !preview.trim() || preview.length > 5000))) return;
-    return { action: "peer", senderId, chatId: sender.chatId, preview };
+    return { action: "admin-dm", senderId, chatId: sender.chatId, preview };
   }
   if (message.action === "workspace") {
     const { args, userScopes } = message;
@@ -123,6 +123,8 @@ class PaneWorker implements ConversationWorker {
   private onEvent?: (event: WorkerEvent) => void;
   // Only a controller-issued delivery can identify a sender in a shared chat.
   private readonly senders = new Map<string, Sender>();
+  // A reply grant survives release of the initiating turn, not the pane.
+  private readonly replies = new Map<string, { sender: Sender; until: number }>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
   private readonly deliveries = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
   constructor(private options: HerdrWorkersOptions, private userId: string) {
@@ -184,7 +186,7 @@ class PaneWorker implements ConversationWorker {
       if (key.startsWith("PI_SUBAGENT_") || key.startsWith("PI_LARK_") || ["PI_SESSION_ID", "PI_SESSION_FILE"].includes(key)) delete childEnv[key];
     }
     Object.assign(childEnv, { PI_LARK_WORKER: "1", PI_LARK_BRAND: this.options.brand ?? "lark", PI_LARK_SOCKET: socketPath, PI_LARK_RUN_ID: runId, PI_LARK_TOKEN: token });
-    if (this.options.adminId === this.userId) childEnv.PI_LARK_PEER = "1";
+    if (this.options.adminId === this.userId) childEnv.PI_LARK_ADMIN_DM = "1";
     const extension = this.options.workerExtensionPath ?? fileURLToPath(new URL("./worker-extension.ts", import.meta.url));
     const args = ["--session", this.sessionFile, "-e", extension];
     const model = savedModel(this.sessionFile) ?? this.options.model;
@@ -241,7 +243,10 @@ class PaneWorker implements ConversationWorker {
     this.onEvent = onEvent;
     await this.deliver({ type: "prompt", text, sender }, sender);
   }
-  interrupt(): Promise<void> { return this.deliver({ type: "abort" }); }
+  interrupt(): Promise<void> {
+    this.replies.clear();
+    return this.deliver({ type: "abort" });
+  }
   private async deliver(payload: object, sender?: Sender): Promise<void> {
     if (!this.isConnected()) throw new Error("Pi worker is not connected");
     const id = randomBytes(12).toString("hex");
@@ -264,6 +269,14 @@ class PaneWorker implements ConversationWorker {
     } finally { clearTimeout(timer); this.deliveries.delete(id); }
   }
   private handle(message: any): void {
+    if (message.type === "defer") {
+      const sender = this.senders.get(message.deliveryId);
+      if (sender?.chatType !== "p2p" || sender.userId !== this.options.adminId ||
+          typeof message.id !== "string" || !/^[a-f0-9]{32}$/.test(message.id)) return;
+      if (this.replies.size >= 256) this.replies.delete(this.replies.keys().next().value!);
+      this.replies.set(message.id, { sender, until: Date.now() + 30 * 60_000 });
+      return;
+    }
     if (message.type === "release") {
       if (this.senders.delete(message.id)) {
         for (const request of this.requests.values())
@@ -293,7 +306,15 @@ class PaneWorker implements ConversationWorker {
     this.requests.set(message.id, { controller, deliveryId: message.deliveryId });
     let response: WorkerResponse = { ok: false, text: "控制端不支持该请求。" };
     try {
-      const request = parseRequest(message, this.senders.get(message.deliveryId));
+      let request: WorkerRequest | undefined;
+      if (message.action === "resume") {
+        const grant = this.replies.get(message.token);
+        // Consume before awaiting the controller's live identity/permission check.
+        this.replies.delete(message.token);
+        if (grant && Date.now() < grant.until) request = parseRequest({ action: "admin-dm" }, grant.sender);
+      } else {
+        request = parseRequest(message, this.senders.get(message.deliveryId));
+      }
       if (request && this.options.onRequest) response = await this.options.onRequest(this.userId, request,
         AbortSignal.any([controller.signal, this.abort.signal]));
     } catch { response = { ok: false, text: "控制端处理请求失败。" }; }

@@ -8,6 +8,12 @@ import { botBadge, MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type 
 const inputType = "lark";
 const MAX_FRAME_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
+type ResumeRequest = { action: "resume"; token: string };
+
+function replyToken(message: { details?: unknown }): string | undefined {
+  const token = (message.details as { larkReply?: unknown } | undefined)?.larkReply;
+  return typeof token === "string" && /^[a-f0-9]{32}$/.test(token) ? token : undefined;
+}
 
 function isCommentary(signature: unknown): boolean {
   if (typeof signature !== "string" || !signature.startsWith("{")) return false;
@@ -43,11 +49,13 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (socket && !socket.destroyed && !socket.writableEnded) socket.write(`${JSON.stringify(message)}\n`);
   };
   let deliveryId: string | undefined;
+  let inputRevision = 0;
   const release = () => {
+    inputRevision++;
     if (deliveryId) send({ type: "release", id: deliveryId });
     deliveryId = undefined;
   };
-  const request = (payload: WorkerRequest<{ deliveryId: string }>, signal?: AbortSignal): Promise<WorkerResponse> => new Promise((resolve) => {
+  const request = (payload: WorkerRequest<{ deliveryId: string }> | ResumeRequest, signal?: AbortSignal): Promise<WorkerResponse> => new Promise((resolve) => {
     if (stopping || !socket || socket.destroyed || socket.writableEnded) {
       resolve({ ok: false, text: "与 Lark 控制端的连接不可用。" }); return;
     }
@@ -58,13 +66,15 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       requests.delete(id);
     };
     const timeout = payload.action === "workspace" ? 24 * 60_000
-      : payload.action === "peer" && payload.preview ? 150_000 : REQUEST_TIMEOUT_MS;
+      : payload.action === "admin-dm" && payload.preview ? 150_000 : REQUEST_TIMEOUT_MS;
     const timer = setTimeout(cancel, timeout);
     requests.set(id, (response) => {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
     });
     signal?.addEventListener("abort", cancel, { once: true });
-    send({ type: "request", id, ...payload });
+    // A worker opened by an older controller uses its original wire name.
+    const action = payload.action === "admin-dm" && process.env.PI_LARK_PEER === "1" ? "peer" : payload.action;
+    send({ type: "request", id, ...payload, action });
   });
   const cleanup = (): void => {
     stopping = true; clearTimeout(textTimer); queuedText = undefined;
@@ -118,6 +128,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       if (!ctx || typeof message?.id !== "string" || !message.id) { socket?.destroy(); return; }
       if (message.type === "abort") {
         // This is Pi's abort, not cancellation of a Lark-owned job/queue.
+        release();
         try { ctx.abort(); send({ type: "accepted", id: message.id }); }
         catch { send({ type: "rejected", id: message.id }); }
         continue;
@@ -166,18 +177,27 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (!socketPath || !runId || !token) {
       ctx.ui.notify("Lark 会话未配置本机通信连接，请重新打开会话。", "error"); ctx.shutdown(); return;
     }
-    if (process.env.PI_LARK_PEER === "1") {
-      // Optional pi-peer integration. Never use a local dialog for a remote tool call.
+    if (process.env.PI_LARK_ADMIN_DM === "1" || process.env.PI_LARK_PEER === "1") {
       const authorize = async (preview?: string, signal?: AbortSignal) => {
         signal?.throwIfAborted();
         const id = deliveryId;
-        if (!forwardReply || !id) throw new Error("仅可在当前管理员私聊中使用 peer。");
-        const result = await request({ action: "peer", deliveryId: id, preview }, signal);
+        if (!forwardReply || !id) throw new Error("仅可在当前管理员私聊中使用。");
+        const result = await request({ action: "admin-dm", deliveryId: id, preview }, signal);
         signal?.throwIfAborted();
         if (!result.ok) throw new Error(result.text);
         if (stopping || !forwardReply || id !== deliveryId) throw new Error("当前私聊回合已结束。");
       };
-      pi.events.emit("pi-lark:peer", { ctx: eventCtx, authorize });
+      // Capture while handling the original input. A later custom message may
+      // return this in details.larkReply, but never inherits the sender's tools.
+      const captureReply = (): string | undefined => {
+        if (stopping || !forwardReply || !deliveryId) return;
+        const id = randomBytes(16).toString("hex");
+        send({ type: "defer", id, deliveryId });
+        return id;
+      };
+      const bridge = { ctx: eventCtx, authorize, captureReply };
+      pi.events.emit("pi-lark:admin-dm", bridge);
+      pi.events.emit("pi-lark:peer", bridge); // Existing consumer, until it adopts the generic event.
     }
     socket = createConnection(socketPath); socket.setEncoding("utf8");
     socket.on("connect", () => { send({ type: "hello", runId, token }); send({ type: "ready" }); });
@@ -195,24 +215,31 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     pendingEnd = undefined;
   };
   pi.on("before_agent_start", event => {
-    initialLarkBatch = event.messageType === "custom" && event.message.customType === inputType;
+    initialLarkBatch = event.messageType === "custom" &&
+      (event.message.customType === inputType || !!replyToken(event.message));
   });
-  pi.on("message_start", (event) => {
+  pi.on("message_start", async (event) => {
     // Pi emits inputs here when consumed, not when queued.
     if (event.message.role === "user" || event.message.role === "custom") {
-      const remote = event.message.role === "custom" && event.message.customType === inputType;
-      if (!remote && event.message.role === "custom" && initialLarkBatch && forwardReply) return;
+      const direct = event.message.role === "custom" && event.message.customType === inputType;
+      const token = !direct && event.message.role === "custom" ? replyToken(event.message) : undefined;
+      if (!direct && !token && event.message.role === "custom" && initialLarkBatch && forwardReply) return;
       finishPending();
-      if (!remote) {
-        initialLarkBatch = false;
+      if (!direct) {
+        if (!token) initialLarkBatch = false;
         discardText();
         if (outputOpen) emit({ type: "done", text: "本次回复已结束。" });
       }
       release();
-      if (remote && event.message.role === "custom")
+      if (direct && event.message.role === "custom")
         deliveryId = (event.message.details as { deliveryId?: string } | undefined)?.deliveryId;
-      forwardReply = remote;
+      forwardReply = direct;
       text = "";
+      if (token) {
+        const revision = inputRevision;
+        const reply = await request({ action: "resume", token });
+        if (revision === inputRevision && !stopping) forwardReply = reply.ok;
+      }
     }
     if (event.message.role === "assistant") {
       initialLarkBatch = false;

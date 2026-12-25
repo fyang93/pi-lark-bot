@@ -260,7 +260,7 @@ export class BotController {
   private pendingBatch?: IncomingMessage[];
   private readonly workspace: Workspace;
   private readonly approvals = new ApprovalCards();
-  private readonly senderCalls = new Map<AbortController, { key: string; senderId: string; groupId?: string; peer: boolean }>();
+  private readonly senderCalls = new Map<AbortController, { key: string; senderId: string; groupId?: string; adminDM: boolean }>();
   private readonly chats = new Map<string, string>();
   private readonly channels = new Map<string, { worker: ConversationWorker; output: ChatOutput }>();
   private get pushTarget(): PushTarget | undefined {
@@ -332,8 +332,8 @@ export class BotController {
     const previous = this.options.config;
     const changed = config.brand !== previous.brand || config.appSecret !== previous.appSecret;
     if (changed) this.workspace.clear();
-    for (const [call, { senderId, groupId, peer }] of this.senderCalls)
-      if (changed || (peer && senderId !== config.adminId) || !this.isAllowed(senderId, groupId, config)) call.abort();
+    for (const [call, { senderId, groupId, adminDM }] of this.senderCalls)
+      if (changed || (adminDM && senderId !== config.adminId) || !this.isAllowed(senderId, groupId, config)) call.abort();
     for (const id of [previous.adminId, ...previous.allowlist])
       if (id && !this.isAllowed(id, undefined, config)) this.workspace.forget(id);
     this.options.config = config;
@@ -698,13 +698,13 @@ export class BotController {
   /** A shared worker may send content, never change the destination or grants. */
   async handleWorkerRequest(key: string, request: WorkerRequest, signal = new AbortController().signal): Promise<WorkerResponse> {
     if (!this.active) return { ok: false, text: "Lark 机器人当前未在监听。" };
-    if (request.action === "workspace" || request.action === "peer") {
+    if (request.action === "workspace" || request.action === "admin-dm") {
       const chat = this.chats.get(key), { config, transport } = this.options;
       const group = key.startsWith("group:");
       if (!chat || (group ? key !== "group:" + chat : key !== request.senderId))
         return { ok: false, text: "工作区身份与当前会话不匹配。" };
-      const peer = request.action === "peer";
-      if (peer && (group || request.chatId !== chat || request.senderId !== config.adminId))
+      const adminDM = request.action === "admin-dm";
+      if (adminDM && (group || request.chatId !== chat || request.senderId !== config.adminId))
         return { ok: false, text: "仅机器人管理员私聊可用。" };
       const call = new AbortController();
       const groupId = group ? chat : undefined;
@@ -714,16 +714,16 @@ export class BotController {
         active.throwIfAborted();
         const current = this.options.config;
         if (!this.active || this.chats.get(key) !== chat || config.appSecret !== current.appSecret ||
-            config.brand !== current.brand || (peer && request.senderId !== current.adminId) || !this.isAllowed(request.senderId, groupId))
+            config.brand !== current.brand || (adminDM && request.senderId !== current.adminId) || !this.isAllowed(request.senderId, groupId))
           throw new WorkspaceError("会话或权限已变化，请重新发起任务。");
       };
-      this.senderCalls.set(call, { key, senderId: request.senderId, groupId, peer });
+      this.senderCalls.set(call, { key, senderId: request.senderId, groupId, adminDM });
       try {
-        if (!peer) return await this.workspace.run(config, transport, key, chat, request, check, active);
+        if (!adminDM) return await this.workspace.run(config, transport, key, chat, request, check, active);
         await check();
         if (request.preview !== undefined) {
           await this.approvals.run(transport, {
-            chat, sender: request.senderId, title: "确认本机 Pi 会话操作", details: request.preview, button: "允许一次",
+            chat, sender: request.senderId, title: "确认本次操作", details: request.preview, button: "允许一次",
           }, active, async () => {
             await check();
             return { text: "", status: "已授权一次，执行结果以会话回复为准。" };
