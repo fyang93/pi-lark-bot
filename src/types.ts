@@ -99,7 +99,8 @@ export interface WorkspaceCommand {
   userScopes?: string[];
 }
 
-export type WorkerRequest<Origin = { senderId: string }> =
+export type WorkerRequest<Origin = { senderId: string; chatId?: string }> =
+  | ({ action: "peer"; preview?: string } & Origin)
   | ({ action: "workspace" } & WorkspaceCommand & Origin)
   | { action: "push"; text: string }
   | { action: "send-file"; path: string; name?: string };

@@ -57,7 +57,9 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       requests.get(id)?.({ ok: false, text: signal?.aborted ? "已中断。" : "Lark 控制端超时未响应。" });
       requests.delete(id);
     };
-    const timer = setTimeout(cancel, payload.action === "workspace" ? 24 * 60_000 : REQUEST_TIMEOUT_MS);
+    const timeout = payload.action === "workspace" ? 24 * 60_000
+      : payload.action === "peer" && payload.preview ? 150_000 : REQUEST_TIMEOUT_MS;
+    const timer = setTimeout(cancel, timeout);
     requests.set(id, (response) => {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
     });
@@ -163,6 +165,19 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     ctx.ui.setStatus("lark", botBadge("🐣", process.env.PI_LARK_BRAND));
     if (!socketPath || !runId || !token) {
       ctx.ui.notify("Lark 会话未配置本机通信连接，请重新打开会话。", "error"); ctx.shutdown(); return;
+    }
+    if (process.env.PI_LARK_PEER === "1") {
+      // Optional pi-peer integration. Never use a local dialog for a remote tool call.
+      const authorize = async (preview?: string, signal?: AbortSignal) => {
+        signal?.throwIfAborted();
+        const id = deliveryId;
+        if (!forwardReply || !id) throw new Error("仅可在当前管理员私聊中使用 peer。");
+        const result = await request({ action: "peer", deliveryId: id, preview }, signal);
+        signal?.throwIfAborted();
+        if (!result.ok) throw new Error(result.text);
+        if (stopping || !forwardReply || id !== deliveryId) throw new Error("当前私聊回合已结束。");
+      };
+      pi.events.emit("pi-lark:peer", { ctx: eventCtx, authorize });
     }
     socket = createConnection(socketPath); socket.setEncoding("utf8");
     socket.on("connect", () => { send({ type: "hello", runId, token }); send({ type: "ready" }); });

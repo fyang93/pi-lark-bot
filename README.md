@@ -42,6 +42,7 @@ Start an interactive Pi session in `herdr` from the target project and trust it 
 
 - **DM:** “What meetings do I have tomorrow?” — primary calendar lookups use your personal identity, not the bot’s calendar.
 - **DM or group:** Ask the bot to summarize a shared document, send images or files, or reply to an attachment with instructions.
+- **Local Pi sessions (admin DM only):** With [pi-peer](https://github.com/norepfy/pi-peer) ≥ 0.2.0 installed in the worker, try “Ask the local Pi peer alice for an update” and later “Check alice’s reply.” Confirm sends, alias changes and reading message bodies on the original DM card. No automatic forwarding.
 - **Group access (admin only):** `@bot 授权 @Alice 使用你` — pick both `@mentions` from the client. Group-wide authorization applies only to that group.
 - **Proactive notifications (admin only):** Send `以后把消息推送到这里` in the target chat (`@mention` the bot first in groups).
 

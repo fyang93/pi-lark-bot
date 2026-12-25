@@ -24,6 +24,7 @@ export interface HerdrWorkersOptions {
   thinkingLevel?: string;
   startupTimeoutMs?: number;
   workerExtensionPath?: string;
+  adminId?: string;
   /** Explicit child environment overrides, useful for isolated tests. Not written to argv. */
   env?: NodeJS.ProcessEnv;
   /** Serve a worker-initiated request. The key is the worker's own conversation key. */
@@ -31,7 +32,14 @@ export interface HerdrWorkersOptions {
 }
 
 /** A worker may only ask for these; it never supplies a chat ID of its own. */
-function parseRequest(message: any, senderId?: string): WorkerRequest | undefined {
+function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined {
+  const senderId = sender?.userId;
+  if (message.action === "peer") {
+    const { preview } = message;
+    if (!senderId || sender?.chatType !== "p2p" ||
+        (preview !== undefined && (typeof preview !== "string" || !preview.trim() || preview.length > 5000))) return;
+    return { action: "peer", senderId, chatId: sender.chatId, preview };
+  }
   if (message.action === "workspace") {
     const { args, userScopes } = message;
     if (typeof senderId !== "string" || !senderId || !Array.isArray(args) || !args.length ||
@@ -114,7 +122,7 @@ class PaneWorker implements ConversationWorker {
   private rejectReady?: (error: Error) => void;
   private onEvent?: (event: WorkerEvent) => void;
   // Only a controller-issued delivery can identify a sender in a shared chat.
-  private readonly senders = new Map<string, string>();
+  private readonly senders = new Map<string, Sender>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
   private readonly deliveries = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
   constructor(private options: HerdrWorkersOptions, private userId: string) {
@@ -176,6 +184,7 @@ class PaneWorker implements ConversationWorker {
       if (key.startsWith("PI_SUBAGENT_") || key.startsWith("PI_LARK_") || ["PI_SESSION_ID", "PI_SESSION_FILE"].includes(key)) delete childEnv[key];
     }
     Object.assign(childEnv, { PI_LARK_WORKER: "1", PI_LARK_BRAND: this.options.brand ?? "lark", PI_LARK_SOCKET: socketPath, PI_LARK_RUN_ID: runId, PI_LARK_TOKEN: token });
+    if (this.options.adminId === this.userId) childEnv.PI_LARK_PEER = "1";
     const extension = this.options.workerExtensionPath ?? fileURLToPath(new URL("./worker-extension.ts", import.meta.url));
     const args = ["--session", this.sessionFile, "-e", extension];
     const model = savedModel(this.sessionFile) ?? this.options.model;
@@ -230,15 +239,15 @@ class PaneWorker implements ConversationWorker {
   async run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender): Promise<void> {
     signal?.throwIfAborted();
     this.onEvent = onEvent;
-    await this.deliver({ type: "prompt", text, sender }, sender?.userId);
+    await this.deliver({ type: "prompt", text, sender }, sender);
   }
   interrupt(): Promise<void> { return this.deliver({ type: "abort" }); }
-  private async deliver(payload: object, senderId?: string): Promise<void> {
+  private async deliver(payload: object, sender?: Sender): Promise<void> {
     if (!this.isConnected()) throw new Error("Pi worker is not connected");
     const id = randomBytes(12).toString("hex");
-    if (senderId) {
+    if (sender) {
       if (this.senders.size >= 256) this.senders.delete(this.senders.keys().next().value!);
-      this.senders.set(id, senderId);
+      this.senders.set(id, sender);
     }
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -281,7 +290,7 @@ class PaneWorker implements ConversationWorker {
   private async respond(message: any): Promise<void> {
     if (typeof message.id !== "string" || !message.id || this.requests.has(message.id)) return;
     const controller = new AbortController();
-    this.requests.set(message.id, { controller, deliveryId: message.action === "workspace" ? message.deliveryId : undefined });
+    this.requests.set(message.id, { controller, deliveryId: message.deliveryId });
     let response: WorkerResponse = { ok: false, text: "控制端不支持该请求。" };
     try {
       const request = parseRequest(message, this.senders.get(message.deliveryId));

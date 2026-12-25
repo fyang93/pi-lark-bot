@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { ApprovalCards } from "./approval.ts";
+import type { ApprovalCards } from "./approval.ts";
 import { deletionTarget, deleteScopes, fileTitle, deleteConfirmed } from "./drive-delete.ts";
 import { access, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -166,12 +166,11 @@ async function execute(file: string, args: string[], config: BotConfig, token: s
 
 /** One per controller. No refresh token, personal CLI profile or worker-supplied destination. */
 export class Workspace {
-  readonly approvals = new ApprovalCards();
   private readonly downloads: string;
   private readonly grants = new Map<string, Map<string, UserGrant & { expiry: NodeJS.Timeout }>>();
   private readonly authorizing = new Set<string>();
 
-  constructor(stateDir: string) { this.downloads = join(stateDir, "downloads"); }
+  constructor(stateDir: string, private readonly approvals: ApprovalCards) { this.downloads = join(stateDir, "downloads"); }
 
   forget(key: string) {
     for (const grant of this.grants.get(key)?.values() ?? []) clearTimeout(grant.expiry);
