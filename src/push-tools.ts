@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MAX_PUSH_BYTES, type WorkerResponse } from "./types.ts";
+import { checkReply, MAX_PUSH_BYTES, type ChatReply, type WorkerResponse } from "./types.ts";
 
 /**
  * How this session reaches the bot. A worker pane holds no credentials and asks
@@ -10,7 +10,7 @@ import { MAX_PUSH_BYTES, type WorkerResponse } from "./types.ts";
 export interface PushToolHandlers {
   push(text: string, ctx: ExtensionContext): Promise<WorkerResponse>;
   /** Only chat-bound workers supply this; the controller resolves the destination. */
-  sendFile?(path: string, name?: string): Promise<WorkerResponse>;
+  reply?(message: ChatReply, signal?: AbortSignal): Promise<WorkerResponse>;
 }
 
 function result(response: WorkerResponse): { content: [{ type: "text"; text: string }]; details: object } {
@@ -35,16 +35,21 @@ export function registerPushTools(pi: ExtensionAPI, handlers: PushToolHandlers):
     },
   });
 
-  if (handlers.sendFile) pi.registerTool({
-    name: "lark_send_file",
-    label: "Send File to This Chat",
-    description: "Send a user-selected file to this chat (max 30 MB). Use only on request; never for the global push target.",
-    promptSnippet: "Send a user-selected local file to the current Feishu/Lark conversation",
-    promptGuidelines: ["Use lark_send_file only for a user-selected file; claim delivery only after success."],
+  if (handlers.reply) pi.registerTool({
+    name: "lark_reply",
+    label: "Reply to This Chat",
+    description: "Send a requested file (30 MB max) or a later update to this bound chat. Normal chat answers are automatic: send only the file in that turn. Never relay local or unrelated content without explicit consent.",
     parameters: Type.Object({
-      path: Type.String({ description: "Absolute path or workspace-relative path to the file the user selected." }),
-      name: Type.Optional(Type.String({ description: "Optional filename shown to the recipient." })),
-    }),
-    execute: async (_toolCallId, params) => result(await handlers.sendFile!(params.path, params.name)),
+      text: Type.Optional(Type.String({ description: "Later update, up to 12,000 UTF-8 bytes." })),
+      path: Type.Optional(Type.String({ description: "Absolute or workspace-relative file path." })),
+      name: Type.Optional(Type.String({ description: "Display name for the file." })),
+    }, { additionalProperties: false }),
+    execute: async (_id, { text, path, name }, signal) => {
+      signal?.throwIfAborted();
+      const message = { text, path, name };
+      const error = checkReply(message);
+      if (error) throw new Error(error);
+      return result(await handlers.reply!(message, signal));
+    },
   });
 }

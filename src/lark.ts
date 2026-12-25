@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as Lark from "@larksuiteoapi/node-sdk";
 import { PermissionPolicyError } from "./registration.ts";
 import { STATE_DIR_NAME } from "./storage.ts";
-import { CardUpdateRateLimit, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage } from "./types.ts";
+import { CardUpdateRateLimit, type BeforeSend, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage } from "./types.ts";
 import { AttachmentCache, MAX_ATTACHMENT_BYTES, safeFilename } from "./attachment-cache.ts";
 
 /** The SDK surface used here; exported so integration tests can supply a real-shaped fake. */
@@ -142,8 +142,8 @@ export class LarkTransport implements BotTransport {
     return this.client.tokenManager.getTenantAccessToken();
   }
 
-  async send(chatId: string, text: string, replyTo?: string): Promise<string> {
-    return this.sendCard(chatId, card(text), replyTo);
+  async send(chatId: string, text: string, replyTo?: string, beforeSend?: BeforeSend): Promise<string> {
+    return this.sendCard(chatId, card(text), replyTo, beforeSend);
   }
 
   async startStream(chatId: string, text: string): Promise<ReplyStream> {
@@ -203,7 +203,7 @@ export class LarkTransport implements BotTransport {
   async update(messageId: string, text: string): Promise<void> { await this.updateCard(messageId, card(text)); }
 
   /** Upload a user-selected local file and send it as a native Feishu/Lark file message. */
-  async sendFile(chatId: string, inputPath: string, displayName?: string): Promise<string> {
+  async sendFile(chatId: string, inputPath: string, displayName?: string, beforeSend?: BeforeSend): Promise<string> {
     const root = await realpath(this.projectDir);
     // The user decides which readable local file to share. Relative paths are
     // resolved from the workspace; absolute paths are accepted as-is.
@@ -228,13 +228,13 @@ export class LarkTransport implements BotTransport {
     const uploaded = await this.request(async () => {
       const result = await this.client.im.v1.file.create({ data: { file_type: fileType, file_name: fileName, file: bytes } });
       return result?.file_key ? { code: 0, data: result } : result;
-    });
+    }, { beforeSend });
     const fileKey = uploaded?.data?.file_key;
     if (typeof fileKey !== "string" || !fileKey) throw this.failure();
     const data = { msg_type: "file", content: JSON.stringify({ file_key: fileKey }), uuid: randomUUID() };
     const response = await this.request(() => this.client.im.v1.message.create({
       data: { ...data, receive_id: chatId }, params: { receive_id_type: "chat_id" },
-    }));
+    }), { beforeSend });
     const id = response?.data?.message_id;
     if (typeof id !== "string" || !id) throw this.failure();
     return id;
@@ -313,12 +313,12 @@ export class LarkTransport implements BotTransport {
     return { ...base, attachments };
   }
 
-  async sendCard(chatId: string, value: object, replyTo?: string): Promise<string> {
+  async sendCard(chatId: string, value: object, replyTo?: string, beforeSend?: BeforeSend): Promise<string> {
     // Lark uses uuid for idempotency. Keep it stable across retries of this one send.
     const data = { msg_type: "interactive", content: JSON.stringify(value), uuid: randomUUID() };
     const response = replyTo
-      ? await this.request(() => this.client.im.v1.message.reply({ data, path: { message_id: replyTo } }))
-      : await this.request(() => this.client.im.v1.message.create({ data: { ...data, receive_id: chatId }, params: { receive_id_type: "chat_id" } }));
+      ? await this.request(() => this.client.im.v1.message.reply({ data, path: { message_id: replyTo } }), { beforeSend })
+      : await this.request(() => this.client.im.v1.message.create({ data: { ...data, receive_id: chatId }, params: { receive_id_type: "chat_id" } }), { beforeSend });
     const messageId = response?.data?.message_id;
     if (typeof messageId !== "string" || !messageId) throw this.failure();
     return messageId;
@@ -489,7 +489,7 @@ export class LarkTransport implements BotTransport {
     throw this.failure();
   }
 
-  private async request(operation: () => Promise<any>, { kind, signal }: { kind?: "card-update" | "card-create"; signal?: AbortSignal } = {}): Promise<any> {
+  private async request(operation: () => Promise<any>, { kind, signal, beforeSend }: { kind?: "card-update" | "card-create"; signal?: AbortSignal; beforeSend?: BeforeSend } = {}): Promise<any> {
     const denied = (code: unknown) => {
       if (kind !== "card-create" || Number(code) !== 99991672) return false;
       const notify = !this.cardKitRetryAt;
@@ -500,6 +500,7 @@ export class LarkTransport implements BotTransport {
     const limited = (code: unknown) => kind === "card-update" && [230429, 230020, 99991400].includes(Number(code));
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       let response: any;
+      if (beforeSend) await beforeSend();
       signal?.throwIfAborted();
       try { response = signal ? await waitForSdk(operation(), signal) : await operation(); }
       catch (error) {

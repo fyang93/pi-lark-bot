@@ -8,12 +8,7 @@ import { botBadge, MAX_PROMPT_BYTES, type WorkerEvent, type WorkerRequest, type 
 const inputType = "lark";
 const MAX_FRAME_BYTES = 512 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
-type ResumeRequest = { action: "resume"; token: string; text?: string };
-
-function replyToken(message: { details?: unknown }): string | undefined {
-  const token = (message.details as { larkReply?: unknown } | undefined)?.larkReply;
-  return typeof token === "string" && /^[a-f0-9]{32}$/.test(token) ? token : undefined;
-}
+type ResumeRequest = { action: "resume"; token: string; text: string };
 
 function isCommentary(signature: unknown): boolean {
   if (typeof signature !== "string" || !signature.startsWith("{")) return false;
@@ -50,6 +45,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   };
   let deliveryId: string | undefined;
   let activeInput: string | undefined;
+  let localInput = false;
   let continuations = new AbortController();
   let inputRevision = 0;
   const release = () => {
@@ -65,11 +61,13 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     const id = randomBytes(12).toString("hex");
     const cancel = () => {
       send({ type: "cancel", id });
-      requests.get(id)?.({ ok: false, text: signal?.aborted ? "已中断。" : "Lark 控制端超时未响应。" });
+      const reason = signal?.aborted ? "已中断。" : "Lark 控制端超时未响应。";
+      requests.get(id)?.({ ok: false, text: payload.action === "reply" ? reason + "发送结果不明，请核实，勿自动重发。" : reason });
       requests.delete(id);
     };
     const timeout = payload.action === "workspace" ? 24 * 60_000
-      : payload.action === "admin-dm" && payload.preview ? 150_000 : REQUEST_TIMEOUT_MS;
+      : payload.action === "reply" && payload.path ? 300_000
+      : payload.action === "reply" || payload.action === "resume" || (payload.action === "admin-dm" && payload.preview) ? 150_000 : REQUEST_TIMEOUT_MS;
     const timer = setTimeout(cancel, timeout);
     requests.set(id, (response) => {
       clearTimeout(timer); signal?.removeEventListener("abort", cancel); resolve(response);
@@ -172,7 +170,19 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
   });
   if (socketPath) registerPushTools(pi, {
     push: (value) => request({ action: "push", text: value }),
-    sendFile: (path, name) => request({ action: "send-file", path, name }),
+    async reply(message, signal) {
+      if (forwardReply && message.text !== undefined)
+        throw new Error("本回合文字会自动回复，请直接回答。若需附件，请仅发送文件。此次未发送任何内容。");
+      const revision = inputRevision;
+      if (localInput) {
+        const preview = [message.text, message.path && "文件：" + message.path].filter(Boolean).join("\n");
+        if (!await ctx?.ui.confirm("发送到此标签页绑定的飞书聊天？", preview, { signal }))
+          throw new Error("未确认，不发送本机内容。");
+      }
+      signal?.throwIfAborted();
+      if (revision !== inputRevision) throw new Error("当前输入已切换，未发送。");
+      return request({ action: "reply", ...message, deliveryId }, signal);
+    },
   });
   pi.on("session_start", (_event, eventCtx) => {
     ctx = eventCtx;
@@ -181,47 +191,32 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       ctx.ui.notify("Lark 会话未配置本机通信连接，请重新打开会话。", "error"); ctx.shutdown(); return;
     }
     if (process.env.PI_LARK_ADMIN_DM === "1") {
-      const authorize = async (preview?: string, signal?: AbortSignal) => {
-        signal?.throwIfAborted();
-        const id = deliveryId;
-        if (!forwardReply || !id) throw new Error("仅可在当前管理员私聊中使用。");
-        const result = await request({ action: "admin-dm", deliveryId: id, preview }, signal);
-        signal?.throwIfAborted();
-        if (!result.ok) throw new Error(result.text);
-        if (stopping || !forwardReply || id !== deliveryId) throw new Error("当前私聊回合已结束。");
-      };
-      // Capture while handling the original input. A later custom message may
-      // return this in details.larkReply, but never inherits the sender's tools.
-      const captureReply = (): string | undefined => {
-        if (stopping || !forwardReply || !deliveryId) return;
-        const id = randomBytes(16).toString("hex");
-        send({ type: "defer", id, deliveryId });
-        return id;
-      };
-      pi.events.emit("pi-lark:admin-dm", { ctx: eventCtx, authorize, captureReply });
       // Generic session entrance. Bind the request before any asynchronous
       // authorization. A deferred sink never inherits tool or sender rights.
       pi.events.emit("pi:session-entry", {
         ctx: eventCtx,
         current() {
-          const revision = inputRevision;
+          const id = deliveryId;
           const input = activeInput;
-          if (input === undefined || !forwardReply || !deliveryId) throw Error("仅可在当前管理员私聊中使用。");
+          if (input === undefined || !forwardReply || !id) throw Error("仅可在当前管理员私聊中使用。");
           function check() {
-            if (revision !== inputRevision || stopping || !forwardReply || !deliveryId)
+            if (id !== deliveryId || stopping || !forwardReply)
               throw Error("当前私聊回合已结束。");
           }
           return {
             input, signal: continuations.signal,
             async authorize(preview?: string, signal?: AbortSignal) {
               check();
-              await authorize(preview, signal);
+              signal?.throwIfAborted();
+              const result = await request({ action: "admin-dm", deliveryId: id, preview }, signal);
+              signal?.throwIfAborted();
               check();
+              if (!result.ok) throw Error(result.text);
             },
             defer() {
               check();
-              const token = captureReply();
-              if (!token) throw Error("当前私聊回合已结束。");
+              const token = randomBytes(16).toString("hex");
+              send({ type: "defer", id: token, deliveryId: id });
               return async (text: string, signal: AbortSignal) => {
                 signal.throwIfAborted();
                 const result = await request({ action: "resume", token, text }, signal);
@@ -248,18 +243,18 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     pendingEnd = undefined;
   };
   pi.on("before_agent_start", event => {
-    initialLarkBatch = event.messageType === "custom" &&
-      (event.message.customType === inputType || !!replyToken(event.message));
+    initialLarkBatch = event.messageType === "custom" && event.message.customType === inputType;
   });
-  pi.on("message_start", async (event) => {
+  pi.on("message_start", (event) => {
     // Pi emits inputs here when consumed, not when queued.
     if (event.message.role === "user" || event.message.role === "custom") {
       const direct = event.message.role === "custom" && event.message.customType === inputType;
-      const token = !direct && event.message.role === "custom" ? replyToken(event.message) : undefined;
-      if (!direct && !token && event.message.role === "custom" && initialLarkBatch && forwardReply) return;
+      if (!direct && event.message.role === "custom" && initialLarkBatch && forwardReply) return;
+      if (event.message.role === "user") localInput = true;
+      if (direct) localInput = false;
       finishPending();
       if (!direct) {
-        if (!token) initialLarkBatch = false;
+        initialLarkBatch = false;
         discardText();
         if (outputOpen) emit({ type: "done", text: "本次回复已结束。" });
       }
@@ -272,11 +267,6 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
       }
       forwardReply = direct;
       text = "";
-      if (token) {
-        const revision = inputRevision;
-        const reply = await request({ action: "resume", token });
-        if (revision === inputRevision && !stopping) forwardReply = reply.ok;
-      }
     }
     if (event.message.role === "assistant") {
       initialLarkBatch = false;
@@ -320,6 +310,7 @@ export default function larkWorkerExtension(pi: ExtensionAPI): void {
     if (pendingEnd) finishPending();
     else if (outputOpen || queuedText !== undefined) emit({ type: "done", text: text || "当前回合已结束。" });
     initialLarkBatch = false;
+    localInput = false;
     forwardReply = false;
   });
   pi.on("ui_prompt_start", () => { if (outputOpen) emit({ type: "progress", text: "正在等待本地确认…" }); });

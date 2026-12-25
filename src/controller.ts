@@ -9,7 +9,7 @@ import { CardUpdateRateLimit } from "./types.ts";
 import { isMissing, readConfigSnapshot, readPrivateJson, updateConfig, writePrivateJson } from "./storage.ts";
 import { parseBuiltin, matchConfiguredCommand, hasContext, type BotCommand, type ConfiguredCommandMatch } from "./commands.ts";
 import { parseManagement, type ManagementIntent } from "./management.ts";
-import { MAX_PROMPT_BYTES, conversationKey, type BotConfigV2, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
+import { MAX_PROMPT_BYTES, checkReply, type ChatReply, conversationKey, type BotConfigV2, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
 
 /** Where a full part may end: after a blank line, else a line break, else a sentence end, if that is in its second half. */
@@ -211,7 +211,16 @@ function remember(ids: Set<string>, id: string): void {
   if (ids.size > HISTORY_LIMIT) ids.delete(ids.values().next().value!);
 }
 
-interface HandoffQueue { tail: Promise<void>; count: number }
+interface HandoffQueue { tail: Promise<void>; count: number; stops: number }
+interface Channel {
+  worker: ConversationWorker;
+  output: ChatOutput;
+  chatId: string;
+  groupId?: string;
+  lastUserId: string;
+  // Changing speakers must not revoke another member's in-flight send.
+  replies: Map<string, symbol>;
+}
 export interface ControllerOptions {
   config: BotConfigV2;
   stateDir: string;
@@ -261,8 +270,7 @@ export class BotController {
   private readonly workspace: Workspace;
   private readonly approvals = new ApprovalCards();
   private readonly senderCalls = new Map<AbortController, { key: string; senderId: string; groupId?: string; adminDM: boolean }>();
-  private readonly chats = new Map<string, string>();
-  private readonly channels = new Map<string, { worker: ConversationWorker; output: ChatOutput }>();
+  private readonly channels = new Map<string, Channel>();
   private get pushTarget(): PushTarget | undefined {
     const { appId, pushTarget } = this.options.config;
     return pushTarget?.appId === appId ? pushTarget : undefined;
@@ -332,6 +340,22 @@ export class BotController {
     const previous = this.options.config;
     const changed = config.brand !== previous.brand || config.appSecret !== previous.appSecret;
     if (changed) this.workspace.clear();
+    for (const [key, channel] of this.channels) {
+      const { groupId, replies } = channel;
+      const groupRevoked = groupId && previous.groups?.includes(groupId) && !config.groups?.includes(groupId);
+      const hadAccess = replies.size > 0;
+      for (const userId of replies.keys()) {
+        if (!this.isAllowed(userId, groupId, config) || (userId === previous.adminId && userId !== config.adminId)) {
+          replies.delete(userId);
+          channel.worker.revokeReplies?.(userId);
+        }
+      }
+      if (changed || groupRevoked || (hadAccess && !replies.size)) {
+        this.disableReplies(key, true);
+        channel.output.close();
+        this.channels.delete(key);
+      }
+    }
     for (const [call, { senderId, groupId, adminDM }] of this.senderCalls)
       if (changed || (adminDM && senderId !== config.adminId) || !this.isAllowed(senderId, groupId, config)) call.abort();
     for (const id of [previous.adminId, ...previous.allowlist])
@@ -465,11 +489,11 @@ export class BotController {
       if (intent) { await this.manage(message, intent); return; }
       const botCommand = parseBuiltin(message.text);
       const configuredCommand = botCommand ? undefined : matchConfiguredCommand(message, this.options.config.commands);
+      const stops = this.users.get(key)?.stops ?? 0;
       const run = async () => {
         if (this.active) await this.syncConfig();
         if (!this.active) { this.undelivered?.push(message); return; }
         if (!this.isAllowed(message.userId, groupId)) return;
-        this.chats.set(key, message.chatId);
         if (message.unsupported && !(message.unsupported === "empty_text" && message.parentMessageId)) {
           await this.options.transport.send(message.chatId, unsupportedNote(message), message.id);
           return;
@@ -489,12 +513,12 @@ export class BotController {
           await this.executeConfiguredCommand(message, key, current);
           return;
         }
-        await this.execute(message);
+        await this.execute(message, stops);
       };
       // Interrupts must bypass the FIFO and its capacity limit, but not authorization.
       if (botCommand?.name === "stop") { await run(); return; }
       let queue = this.users.get(key);
-      if (!queue) { queue = { tail: Promise.resolve(), count: 0 }; this.users.set(key, queue); }
+      if (!queue) { queue = { tail: Promise.resolve(), count: 0, stops: 0 }; this.users.set(key, queue); }
       if (queue.count >= 20 || Buffer.byteLength(message.text) > MAX_PROMPT_BYTES) {
         void this.options.transport.send(message.chatId, "消息过长或队列已满（最多 20 条），请稍后重试。", message.id).catch(this.onError);
         return;
@@ -580,9 +604,21 @@ export class BotController {
     reply(notice);
   }
 
+  private disableReplies(key: string, bypassedQueue = false): void {
+    const queue = this.users.get(key);
+    // Only an out-of-order stop or revocation can overtake previously queued prompts.
+    if (bypassedQueue && queue) queue.stops++;
+    const channel = this.channels.get(key);
+    if (channel) {
+      channel.replies.clear();
+      channel.worker.revokeReplies?.();
+    }
+  }
+
   // Dispatch abort immediately, in admission order. Only the reply needs
   // to wait for the worker's IPC acknowledgement (up to ten seconds).
   private async interrupt(key: string): Promise<string> {
+    this.disableReplies(key, true);
     const current = this.running.get(key), worker = this.liveChannel(key)?.worker;
     current?.controller.abort();
     for (const [call, active] of this.senderCalls) if (active.key === key) call.abort();
@@ -612,6 +648,7 @@ export class BotController {
   }
 
   private async changeSession(key: string, chatId: string, change: Promise<void>): Promise<void> {
+    this.disableReplies(key);
     for (const [call, active] of this.senderCalls) if (active.key === key) call.abort();
     try { await change; }
     catch (error) {
@@ -699,7 +736,7 @@ export class BotController {
   async handleWorkerRequest(key: string, request: WorkerRequest, signal = new AbortController().signal): Promise<WorkerResponse> {
     if (!this.active) return { ok: false, text: "Lark 机器人当前未在监听。" };
     if (request.action === "workspace" || request.action === "admin-dm") {
-      const chat = this.chats.get(key), { config, transport } = this.options;
+      const chat = this.channels.get(key)?.chatId, { config, transport } = this.options;
       const group = key.startsWith("group:");
       if (!chat || (group ? key !== "group:" + chat : key !== request.senderId))
         return { ok: false, text: "工作区身份与当前会话不匹配。" };
@@ -713,7 +750,7 @@ export class BotController {
         await this.syncConfig();
         active.throwIfAborted();
         const current = this.options.config;
-        if (!this.active || this.chats.get(key) !== chat || config.appSecret !== current.appSecret ||
+        if (!this.active || this.channels.get(key)?.chatId !== chat || config.appSecret !== current.appSecret ||
             config.brand !== current.brand || (adminDM && request.senderId !== current.adminId) || !this.isAllowed(request.senderId, groupId))
           throw new WorkspaceError("会话或权限已变化，请重新发起任务。");
       };
@@ -722,9 +759,7 @@ export class BotController {
         if (!adminDM) return await this.workspace.run(config, transport, key, chat, request, check, active);
         await check();
         if (request.replyText !== undefined) {
-          // Return to the checked conversation, never the mutable push target
-          // or the card for a newer turn.
-          await transport.send(chat, request.replyText);
+          return await this.reply(key, { text: request.replyText }, active, request.senderId);
         } else if (request.preview !== undefined) {
           await this.approvals.run(transport, {
             chat, sender: request.senderId, title: "确认本次操作", details: request.preview, button: "允许一次",
@@ -740,18 +775,44 @@ export class BotController {
       } finally { this.senderCalls.delete(call); }
     }
     if (request.action === "push") return this.push(request.text);
-    if (request.action === "send-file") {
-      const chat = this.chats.get(key);
-      if (!chat || !this.options.transport.sendFile) return { ok: false, text: "当前聊天暂不支持发送文件。" };
-      try {
-        await this.options.transport.sendFile(chat, request.path, request.name);
-        return { ok: true, text: `文件已发送：${request.name ?? request.path}` };
-      } catch (error) {
-        this.onError(error);
-        return { ok: false, text: "文件发送失败。请确认文件可读取、非空且不超过 30 MB；失败后未自动重试。" };
-      }
-    }
+    if (request.action === "reply") return this.reply(key, request, signal, request.senderId);
     return { ok: false, text: "不支持该操作。" };
+  }
+
+  private async reply(key: string, message: ChatReply, signal: AbortSignal, senderId?: string): Promise<WorkerResponse> {
+    const error = checkReply(message);
+    if (error) return { ok: false, text: error };
+    const channel = this.liveChannel(key);
+    const userId = senderId ?? channel?.lastUserId;
+    const grant = userId && channel?.replies.get(userId);
+    if (!channel || !userId || !grant) return { ok: false, text: "当前聊天未启用回复，请等待新的已授权消息。" };
+    const { transport } = this.options;
+    const check = async () => {
+      await this.syncConfig();
+      if (!this.active || signal.aborted || this.liveChannel(key)?.replies.get(userId) !== grant ||
+          !this.isAllowed(userId, channel.groupId))
+        throw new Error("聊天已停止或权限已变化。");
+    };
+    const { path, name, text } = message;
+    if (path && !transport.sendFile) return { ok: false, text: "暂不支持文件，此次未发送任何内容。" };
+    let fileSent = false;
+    try {
+      if (path) {
+        await check();
+        await transport.sendFile!(channel.chatId, path, name, check);
+        fileSent = true;
+      }
+      if (text) {
+        await check();
+        await transport.send(channel.chatId, text, undefined, check);
+      }
+    } catch (error) {
+      this.onError(error);
+      const status = path && !fileSent ? "文件未能确认送达。" + (text ? "文字未发送。" : "")
+        : (fileSent ? "文件已发送。" : "") + "文字未能确认送达。";
+      return { ok: false, text: status + "请先核实，勿自动重发。" };
+    }
+    return { ok: true, text: (fileSent ? "文件已发送。" : "") + (text ? "文字已发送。" : "") };
   }
 
   describeTarget(): string {
@@ -845,7 +906,7 @@ export class BotController {
     } catch (error) { this.onError(error); }
   }
 
-  private async execute(original: IncomingMessage): Promise<void> {
+  private async execute(original: IncomingMessage, stops: number): Promise<void> {
     const { transport, workers } = this.options;
     const { id, userId, chatId, chatType = "p2p" } = original;
     const groupId = chatType === "group" ? chatId : undefined;
@@ -899,12 +960,17 @@ export class BotController {
       signal.throwIfAborted();
       if (!this.active || !this.isAllowed(userId, groupId)) return;
       let channel = this.channels.get(key);
-      if (!channel || channel.worker !== worker) {
+      if (!channel || channel.worker !== worker || channel.chatId !== chatId) {
         channel?.output.close();
-        channel = { worker, output: new ChatOutput(transport, chatId, this.options.streamInterval, this.onError) };
+        channel = { worker, chatId, groupId, lastUserId: userId, replies: new Map(),
+          output: new ChatOutput(transport, chatId, this.options.streamInterval, this.onError) };
         this.channels.set(key, channel);
       }
       const output = channel.output;
+      if (this.users.get(key)?.stops === stops) {
+        channel.lastUserId = userId;
+        if (!channel.replies.has(userId)) channel.replies.set(userId, Symbol());
+      }
       handoffStarted = true;
       await worker.run(request, (event) => {
         if (this.active) output.receive(event);
@@ -913,6 +979,7 @@ export class BotController {
       // Handoff is complete. Pi owns any model work and follow-up queue from here.
     } catch (error) {
       if (!handoffStarted) this.undelivered?.push(original);
+      else this.disableReplies(key);
       if (!signal.aborted) this.onError(error);
       if (this.active && !signal.aborted) await transport.send(chatId,
         "❌ 消息投递失败或状态不确定，请检查 Pi 会话。为避免重复执行，未自动重试。", id);

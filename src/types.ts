@@ -99,11 +99,24 @@ export interface WorkspaceCommand {
   userScopes?: string[];
 }
 
+export interface ChatReply { text?: string; path?: string; name?: string }
+
+// One text card, optionally preceded by one file. Never truncate a reply.
+export function checkReply({ text, path, name }: ChatReply): string | undefined {
+  if (text === undefined && path === undefined) return "请提供文字或文件路径。";
+  if (text !== undefined && (typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > 12_000))
+    return "文字不能为空或超过 12,000 字节。";
+  if (path !== undefined && (typeof path !== "string" || !path.trim() || path.length > 4096))
+    return "请提供有效的文件路径。";
+  if (name !== undefined && (!path || typeof name !== "string" || !name.trim() || name.length > 240))
+    return "文件名必须和文件路径一起提供，最多 240 个字符。";
+}
+
 export type WorkerRequest<Origin = { senderId: string; chatId?: string }> =
   | ({ action: "admin-dm"; preview?: string; replyText?: string } & Origin)
   | ({ action: "workspace" } & WorkspaceCommand & Origin)
   | { action: "push"; text: string }
-  | { action: "send-file"; path: string; name?: string };
+  | ({ action: "reply" } & ChatReply & Partial<Origin>);
 export interface WorkerResponse { ok: boolean; text: string }
 
 /** Chat output only. `done` ends a reply bubble, not an input delivery or background task. */
@@ -120,6 +133,7 @@ export interface ConversationWorker {
   run(text: string, onEvent: (event: WorkerEvent) => void, signal?: AbortSignal, sender?: Sender, userText?: string): Promise<void>;
   /** Abort the current Pi operation without opening a new pane. */
   interrupt?(): Promise<void>;
+  revokeReplies?(userId?: string): void;
   close(): Promise<void>;
 }
 
@@ -141,16 +155,19 @@ export interface ReplyStream {
   close(): Promise<void>;
 }
 
+/** Recheck access before each attempt, including after a slow file upload. */
+export type BeforeSend = () => Promise<void>;
+
 export interface BotTransport {
   readonly state?: string;
   tenantToken?(): Promise<string>;
   /** onDisconnect signals terminal connection loss after startup, not SDK reconnect attempts. */
   start(onMessage: (message: IncomingMessage) => Promise<void>, onDisconnect?: () => void): Promise<void>;
   stop(): Promise<void>;
-  send(chatId: string, text: string, replyTo?: string): Promise<string>;
+  send(chatId: string, text: string, replyTo?: string, beforeSend?: BeforeSend): Promise<string>;
   startStream(chatId: string, text: string): Promise<ReplyStream>;
   /** Upload and deliver a local project file as a Feishu/Lark file message. */
-  sendFile?(chatId: string, path: string, name?: string): Promise<string>;
+  sendFile?(chatId: string, path: string, name?: string, beforeSend?: BeforeSend): Promise<string>;
   /** Resolve quoted resources only after sender authorization succeeds. */
   prepareMessage?(message: IncomingMessage, signal?: AbortSignal): Promise<IncomingMessage>;
   sendCard?(chatId: string, card: object, replyTo?: string): Promise<string>;

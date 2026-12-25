@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { privateDir, STATE_DIR_NAME, writePrivateJson } from "./storage.ts";
-import { MAX_PUSH_BYTES } from "./types.ts";
+import { checkReply, MAX_PUSH_BYTES } from "./types.ts";
 import type { BotConfig, ConversationWorker, ModelSpec, Sender, WorkerEvent, WorkerFactory, WorkerRequest, WorkerResponse } from "./types.ts";
 
 import { closeSurface, createSurface, nameAgent } from "./herdr.ts";
@@ -51,10 +51,11 @@ function parseRequest(message: any, sender?: Sender): WorkerRequest | undefined 
     return typeof message.text === "string" && message.text && Buffer.byteLength(message.text) <= MAX_PUSH_BYTES
       ? { action: "push", text: message.text } : undefined;
   }
-  if (message.action === "send-file") {
-    return typeof message.path === "string" && message.path.length > 0 && message.path.length <= 4096 &&
-      (message.name === undefined || typeof message.name === "string" && message.name.length <= 240)
-      ? { action: "send-file", path: message.path, name: message.name } : undefined;
+  if (message.action === "reply") {
+    if (message.deliveryId !== undefined && (!sender || message.text !== undefined)) return;
+    if (checkReply(message)) return;
+    const { text, path, name } = message;
+    return { action: "reply", text, path, name, senderId };
   }
   return undefined;
 }
@@ -122,7 +123,7 @@ class PaneWorker implements ConversationWorker {
   private rejectReady?: (error: Error) => void;
   private onEvent?: (event: WorkerEvent) => void;
   // Only a controller-issued delivery can identify a sender in a shared chat.
-  private readonly senders = new Map<string, Sender>();
+  private readonly senders = new Map<string, Sender & { repliesStopped?: boolean }>();
   // A reply grant survives release of the initiating turn, not the pane.
   private readonly replies = new Map<string, { sender: Sender; until: number }>();
   private readonly requests = new Map<string, { controller: AbortController; deliveryId?: string }>();
@@ -243,8 +244,15 @@ class PaneWorker implements ConversationWorker {
     this.onEvent = onEvent;
     await this.deliver({ type: "prompt", text, sender, userText }, sender);
   }
+  revokeReplies(userId?: string): void {
+    for (const [token, grant] of this.replies)
+      if (!userId || grant.sender.userId === userId) this.replies.delete(token);
+    // Revoke late defers without breaking workspace identity on queued inputs.
+    for (const sender of this.senders.values())
+      if (!userId || sender.userId === userId) sender.repliesStopped = true;
+  }
   interrupt(): Promise<void> {
-    this.replies.clear();
+    this.revokeReplies();
     return this.deliver({ type: "abort" });
   }
   private async deliver(payload: object, sender?: Sender): Promise<void> {
@@ -252,7 +260,7 @@ class PaneWorker implements ConversationWorker {
     const id = randomBytes(12).toString("hex");
     if (sender) {
       if (this.senders.size >= 256) this.senders.delete(this.senders.keys().next().value!);
-      this.senders.set(id, sender);
+      this.senders.set(id, { ...sender });
     }
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -271,7 +279,7 @@ class PaneWorker implements ConversationWorker {
   private handle(message: any): void {
     if (message.type === "defer") {
       const sender = this.senders.get(message.deliveryId);
-      if (sender?.chatType !== "p2p" || sender.userId !== this.options.adminId ||
+      if (sender?.chatType !== "p2p" || sender.repliesStopped || sender.userId !== this.options.adminId ||
           typeof message.id !== "string" || !/^[a-f0-9]{32}$/.test(message.id)) return;
       if (this.replies.size >= 256) this.replies.delete(this.replies.keys().next().value!);
       this.replies.set(message.id, { sender, until: Date.now() + 30 * 60_000 });
@@ -311,17 +319,12 @@ class PaneWorker implements ConversationWorker {
         const grant = this.replies.get(message.token);
         // Consume before awaiting the controller's live identity/permission check.
         this.replies.delete(message.token);
-        if (grant && Date.now() < grant.until) {
-          const origin = parseRequest({ action: "admin-dm" }, grant.sender);
-          if (origin?.action === "admin-dm") {
-            // Only a deferred, single-use return path may supply final text.
-            if (message.text === undefined) request = origin;
-            else if (typeof message.text === "string" && message.text.trim() && message.text.length <= 8000)
-              request = { ...origin, replyText: message.text };
-          }
+        if (grant && Date.now() < grant.until && typeof message.text === "string" && !checkReply({ text: message.text })) {
+          request = { action: "admin-dm", senderId: grant.sender.userId, chatId: grant.sender.chatId, replyText: message.text };
         }
       } else {
-        request = parseRequest(message, this.senders.get(message.deliveryId));
+        const sender = this.senders.get(message.deliveryId);
+        if (!(message.action === "reply" && sender?.repliesStopped)) request = parseRequest(message, sender);
       }
       if (request && this.options.onRequest) response = await this.options.onRequest(this.userId, request,
         AbortSignal.any([controller.signal, this.abort.signal]));

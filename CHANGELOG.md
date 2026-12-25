@@ -1,3 +1,7 @@
+## [0.7.0]
+
+- `lark_reply` 取代 `lark_send_file`：向当前私聊或群聊发送文件，也可在回合结束后主动发送文字和附件。正常对话仍自动回复，不使用全局推送目标。
+
 ## [0.6.0]
 
 - Compatible extensions can deliver a single delayed result to the originating admin DM without a push target, sharing local prompts, or restoring sender permissions.
