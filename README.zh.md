@@ -17,8 +17,10 @@
 需要 Node.js 22+、已配置模型的 Pi 和 [herdr](https://herdr.dev)。在信任的目标项目目录安装：
 
 ```sh
-pi install --local git:github.com/norepfy/pi-lark
+pi install --local npm:pi-buff-lark
 ```
+
+仅选择一种来源（Git 备选，也是 `pibuff` 使用的来源：`pi install --local git:github.com/norepfy/pi-lark`）。切换来源前，请先在原安装范围移除旧来源（`pi remove --local npm:pi-buff-lark` 或 `pi remove --local git:github.com/norepfy/pi-lark`）。
 
 <details>
 <summary>改用本地源码安装</summary>

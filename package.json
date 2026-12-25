@@ -1,6 +1,5 @@
 {
-  "name": "pi-lark",
-  "private": true,
+  "name": "pi-buff-lark",
   "version": "0.4.1",
   "repository": {
     "type": "git",
@@ -18,12 +17,14 @@
   "files": [
     "src",
     "SETUP.md",
+    "CHANGELOG.md",
     "README.md",
     "LICENSE",
     "assets",
     "README.zh.md"
   ],
   "pi": {
+    "image": "https://raw.githubusercontent.com/norepfy/pi-buff/cf74a90a539a19be178462eb4ffbb2b61cd3116f/assets/pi-lark.png",
     "extensions": [
       "./src/index.ts"
     ]
