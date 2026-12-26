@@ -2,8 +2,8 @@ import { CONFIG_DIR_NAME, type ExtensionAPI, type ExtensionContext } from "@eare
 import { join } from "node:path";
 import { realpath } from "node:fs/promises";
 import { lstatSync, watch, type FSWatcher } from "node:fs";
-import { acquireLock, inspectLock, loadConfig, loadPushTarget, prepareState, saveCredentials, STATE_DIR_NAME, updateConfig } from "./storage.ts";
-import { botBadge } from "./types.ts";
+import { acquireLock, inspectLock, loadConfig, prepareState, saveCredentials, STATE_DIR_NAME, updateConfig } from "./storage.ts";
+import { botBadge, configuredPushTarget } from "./types.ts";
 import type { BotController } from "./controller.ts";
 import { registerPushTools } from "./push-tools.ts";
 import { pushViaOwner, servePush } from "./push-ipc.ts";
@@ -133,9 +133,9 @@ export default function larkBot(pi: ExtensionAPI): void {
         peerStatus = undefined;
         refreshBadge(ctx);
       }
-      if (config?.version !== 2 || !config.adminId) {
+      if (!config?.adminId) {
         stopPolling(ctx);
-        if (config?.version === 2 && !config.adminId) ctx.ui.notify(missingAdmin, "warning");
+        if (config) ctx.ui.notify(missingAdmin, "warning");
         return;
       }
       // Only linked projects participate in owner election and takeover.
@@ -238,7 +238,7 @@ export default function larkBot(pi: ExtensionAPI): void {
     const cwd = await realpath(ctx.cwd);
     const stateDir = join(cwd, CONFIG_DIR_NAME, STATE_DIR_NAME);
     const config = await loadConfig(stateDir);
-    if (config?.version !== 2 || !config.adminId)
+    if (!config?.adminId)
       return { ok: false, text: "此项目的 Lark 机器人当前未在监听。" };
     if (controller && started?.cwd === cwd && started.appId === config.appId) return controller.push(text);
     return pushViaOwner(stateDir, cwd, config.appId, text);
@@ -279,8 +279,7 @@ export default function larkBot(pi: ExtensionAPI): void {
         if (controller && !controller.status.active) await stop(controller).catch(() => {});
         if (!command && !automatic) {
           const config = await loadConfig(stateDir), status = controller?.status;
-          const current = config?.version === 2 ? config : undefined;
-          const target = status?.pushTarget ?? (config ? await loadPushTarget(stateDir, config.appId) : undefined);
+          const target = status?.pushTarget ?? configuredPushTarget(config);
           const lock = await inspectLock(stateDir);
           const listener = status?.active ? "enabled in this pi"
             : lock.state === "running" ? `another pi holds the project lock (PID ${lock.pid})`
@@ -291,10 +290,10 @@ export default function larkBot(pi: ExtensionAPI): void {
             `Project: ${cwd}`,
             `Credentials: ${config ? `${config.brand} / ${config.appId}` : "not connected; run /lark link"}`,
             `Listener: ${listener} · Connection: ${status?.connection ?? "stopped"}`,
-            ...(missingPermissions && missingPermissions.appId === current?.appId
-              ? [`🥚 ${missingPermissions.policy?.message ?? ("应用权限尚未就绪" + (current.adminId ? "，后台自动复查中" : ""))}`] : []),
-            `Admin: ${current?.adminId ?? "not bound; scan QR via /lark link"}`,
-            `Authorized users: ${current?.allowlist.length ?? 0} · Groups: ${current?.groups?.length ?? 0} · Chats: ${status?.users ?? 0} · Pending handoffs: ${status?.queued ?? 0}`,
+            ...(missingPermissions && missingPermissions.appId === config?.appId
+              ? [`🥚 ${missingPermissions.policy?.message ?? ("应用权限尚未就绪" + (config.adminId ? "，后台自动复查中" : ""))}`] : []),
+            `Admin: ${config?.adminId ?? "not bound; scan QR via /lark link"}`,
+            `Authorized users: ${config?.allowlist.length ?? 0} · Groups: ${config?.groups?.length ?? 0} · Chats: ${status?.users ?? 0} · Pending handoffs: ${status?.queued ?? 0}`,
             `Push target: ${target ? `${target.chatType === "group" ? "group" : "direct chat"} ${target.chatId}` : "none (pushing disabled)"}`,
             ...(status?.sessions.map((session) => `${session.userId} → pane ${session.paneId ?? "starting"} · ${session.connected ? "connected" : "disconnected"}`) ?? []),
             `Storage: ${stateDir}`,
@@ -305,7 +304,7 @@ export default function larkBot(pi: ExtensionAPI): void {
           if (rest) { ctx.ui.notify("用法：/lark push。只有管理员能在飞书或 Lark 聊天中更改或清除推送目标。", "warning"); return; }
           const config = await loadConfig(stateDir);
           if (!config) throw new Error("请先执行 /lark link 连接机器人。");
-          const current = controller?.status.pushTarget ?? await loadPushTarget(stateDir, config.appId);
+          const current = controller?.status.pushTarget ?? configuredPushTarget(config);
           ctx.ui.notify(current
             ? `Push target: ${current.chatType === "group" ? "group" : "direct chat"} ${current.chatId}`
             : "No push target configured. The admin can set it in Feishu/Lark chat.", "info");
@@ -364,13 +363,13 @@ export default function larkBot(pi: ExtensionAPI): void {
         }
         const initial = await loadConfig(stateDir);
         if (!initial) throw new Error("请先执行 /lark link 连接机器人。");
-        if (initial.version !== 2 || !initial.adminId) throw new Error(missingAdmin);
+        if (!initial.adminId) throw new Error(missingAdmin);
         if (initial.appId !== restoreAppId) throw new Error("机器人配置已变化，请稍后重试。");
         if (shuttingDown) return;
         release = await acquireLock(stateDir);
         try {
           const locked = await loadConfig(stateDir);
-          if (locked?.version !== 2 || !locked.adminId) throw new Error(missingAdmin);
+          if (!locked?.adminId) throw new Error(missingAdmin);
           if (locked.appId !== initial.appId || locked.adminId !== initial.adminId) throw new Error("配置已变化，请检查后重试。");
           const domain = locked.domain ?? await probeRegistrationDomain(locked, locked.brand);
           const config = await updateConfig(stateDir, (current) => {

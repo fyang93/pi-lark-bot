@@ -4,7 +4,7 @@ import { createConnection } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { BotConfig, BotConfigV1, BotConfigV2, Endpoint, PushTarget } from "./types.ts";
+import type { BotConfig, Endpoint, PushTarget } from "./types.ts";
 import { validateCommands } from "./commands.ts";
 
 export function isMissing(error: unknown): boolean {
@@ -57,21 +57,21 @@ function validateAdminId(value: unknown): string | undefined {
   throw new Error("机器人配置无效：adminId 必须是用户 open_id。");
 }
 
-export function validateConfig(value: unknown): BotConfig {
-  const c = value as {
-    version?: unknown; brand?: unknown; domain?: unknown; appId?: unknown; appSecret?: unknown;
-    adminId?: unknown; groups?: unknown; allowlist?: unknown; pushTarget?: unknown; commands?: unknown;
-  } | null;
+export function validateCredentials(value: unknown) {
+  const c = value as Partial<Record<keyof BotConfig, unknown>> | null;
   if (!c || typeof c !== "object" || Array.isArray(c) ||
-    !["feishu", "lark"].includes(c.brand as string ?? "") ||
+    (c.brand !== "feishu" && c.brand !== "lark") ||
     typeof c.appId !== "string" || !/^cli_[a-zA-Z0-9_-]+$/.test(c.appId) ||
     typeof c.appSecret !== "string" || !c.appSecret.trim() || c.appSecret.length > 4096) {
     throw new Error("机器人配置无效：请检查品牌、以 cli_ 开头的 App ID 和 App Secret。");
   }
-  const brand = c.brand as "feishu" | "lark";
-  const domain: { domain?: "feishu" | "lark" } = c.domain === "feishu" || c.domain === "lark" ? { domain: c.domain } : {};
-  if (c.version === 1) return { version: 1, brand, ...domain, appId: c.appId, appSecret: c.appSecret };
-  if (c.version !== 2) throw new Error("机器人配置无效：请检查品牌、以 cli_ 开头的 App ID 和 App Secret。");
+  return { brand: c.brand, appId: c.appId, appSecret: c.appSecret } as const;
+}
+
+export function validateConfig(value: unknown): BotConfig {
+  const credentials = validateCredentials(value);
+  const c = value as Partial<Record<keyof BotConfig, unknown>>;
+  if (c.version !== 2) throw new Error("机器人配置无效：仅支持 version 2。请先备份并移走旧 config.json，再执行 /lark link。");
   const adminId = validateAdminId(c.adminId);
   if (c.groups !== undefined && (!Array.isArray(c.groups) ||
     c.groups.some((id) => typeof id !== "string" || !/^oc_[A-Za-z0-9_-]{1,125}$/.test(id)))) {
@@ -80,13 +80,10 @@ export function validateConfig(value: unknown): BotConfig {
   if (!Array.isArray(c.allowlist) || c.allowlist.some((user) => typeof user !== "string" || !user || user.length > 256)) {
     throw new Error("机器人配置无效：allowlist 必须是用户 ID 字符串数组。");
   }
-  let pushTarget: PushTarget | null = null;
-  if (c.pushTarget !== null && c.pushTarget !== undefined) {
-    try { pushTarget = validatePushTarget(c.pushTarget); }
-    catch { throw new Error("机器人配置无效：pushTarget 格式无效。"); }
-  } else if (c.pushTarget === undefined) throw new Error("机器人配置无效：pushTarget 必须为对象或 null。");
+  const pushTarget = c.pushTarget === null ? null : validatePushTarget(c.pushTarget);
   return {
-    version: 2, brand, ...domain, appId: c.appId, appSecret: c.appSecret,
+    version: 2, ...credentials,
+    ...(c.domain === "feishu" || c.domain === "lark" ? { domain: c.domain } : {}),
     ...(adminId ? { adminId } : {}),
     ...(c.groups ? { groups: [...new Set(c.groups as string[])].sort() } : {}),
     allowlist: [...new Set(c.allowlist as string[])].filter((id) => id !== adminId).sort(), pushTarget,
@@ -101,19 +98,12 @@ async function checkStateDirs(stateDir: string): Promise<void> {
   }
 }
 
-async function readConfig(stateDir: string): Promise<BotConfig | undefined> {
-  try { await checkStateDirs(stateDir); }
-  catch (error) { if (isMissing(error)) return undefined; throw error; }
-  try { return validateConfig(await readPrivateJson(join(stateDir, "config.json"))); }
-  catch (error) { if (isMissing(error)) return undefined; throw error; }
-}
-
 export async function loadConfig(stateDir: string): Promise<BotConfig | undefined> {
-  return readConfig(stateDir);
+  return (await readConfigSnapshot(stateDir))?.config;
 }
 
 /** Read config.json and its fingerprint from the same file descriptor/version. */
-export async function readConfigSnapshot(stateDir: string): Promise<{ config: BotConfigV2; fingerprint: string } | undefined> {
+export async function readConfigSnapshot(stateDir: string): Promise<{ config: BotConfig; fingerprint: string } | undefined> {
   const path = join(stateDir, "config.json");
   try { await checkStateDirs(stateDir); }
   catch (error) { if (isMissing(error)) return undefined; throw error; }
@@ -128,28 +118,19 @@ export async function readConfigSnapshot(stateDir: string): Promise<{ config: Bo
       let parsed: unknown;
       try { parsed = JSON.parse(raw); } catch { throw new Error(`私有文件的 JSON 格式无效：${path}`); }
       const config = validateConfig(parsed);
-      if (config.version !== 2) throw new Error("机器人配置已损坏或降级。");
       return { config, fingerprint: `${after.dev}:${after.ino}:${after.mtimeMs}:${after.size}` };
     } finally { await handle.close(); }
   }
   throw new Error("配置文件持续变化，无法读取一致快照。");
 }
 
-/** Legacy allowlists contain individual grants only, separate from v2 group grants. */
-export function validateAllowlist(value: unknown): { appId: string; users: string[] } {
-  const stored = value as { appId?: unknown; users?: unknown } | null;
-  if (!stored || typeof stored.appId !== "string" || !Array.isArray(stored.users) ||
-    stored.users.some((user) => typeof user !== "string" || !user)) throw new Error("allowlist.json 格式无效，请检查白名单文件。");
-  return { appId: stored.appId, users: stored.users as string[] };
-}
-
-export function validatePushTarget(value: unknown): PushTarget {
+function validatePushTarget(value: unknown): PushTarget {
   const target = value as Partial<PushTarget> | null;
   if (!target || typeof target !== "object" || Array.isArray(target) || target.version !== 1 ||
     typeof target.appId !== "string" || !target.appId ||
     typeof target.chatId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(target.chatId) ||
     (target.chatType !== "p2p" && target.chatType !== "group")) {
-    throw new Error("push-target.json 格式无效：请检查 appId、chatId 和 chatType。");
+    throw new Error("机器人配置无效：pushTarget 格式无效：请检查 appId、chatId 和 chatType。");
   }
   return { version: 1, appId: target.appId, chatId: target.chatId, chatType: target.chatType,
     setBy: typeof target.setBy === "string" ? target.setBy : "",
@@ -224,6 +205,8 @@ async function withConfigLock<T>(stateDir: string, fn: () => Promise<T>): Promis
   const deadline = Date.now() + 10_000;
   let held = false;
   try {
+    await checkStateDirs(stateDir);
+    await privateDir(stateDir);
     while (!held) {
       try {
         await mkdir(dir, { mode: 0o700 });
@@ -261,146 +244,38 @@ async function cleanupStaleTemps(stateDir: string): Promise<void> {
   } catch (error) { if (!isMissing(error)) throw error; }
 }
 
-const LEGACY_FILES = ["allowlist.json", "push-target.json"];
-
-async function readLegacyAllowlist(stateDir: string, appId: string): Promise<string[]> {
-  try {
-    const stored = validateAllowlist(await readPrivateJson(join(stateDir, "allowlist.json")));
-    return stored.appId === appId ? [...new Set(stored.users)].sort() : [];
-  } catch (error) { if (isMissing(error)) return []; throw error; }
-}
-
-async function readLegacyPushTarget(stateDir: string, appId: string): Promise<PushTarget | null> {
-  try {
-    const target = validatePushTarget(await readPrivateJson(join(stateDir, "push-target.json")));
-    return target.appId === appId ? target : null;
-  } catch (error) { if (isMissing(error)) return null; throw error; }
-}
-
-async function migrateLocked(stateDir: string): Promise<BotConfigV2 | undefined> {
-  let config: BotConfig | undefined;
-  try { config = validateConfig(await readPrivateJson(join(stateDir, "config.json"))); }
-  catch (error) { if (isMissing(error)) return undefined; throw error; }
-  if (config.version === 2) {
-    await privateDir(stateDir);
-    await ensureIgnore(dirname(stateDir));
-    await cleanupStaleTemps(stateDir);
-    return config;
-  }
-  // Validate every legacy sidecar before touching anything, so a corrupt file never yields a partial v2.
-  const migrated = validateConfig({
-    version: 2, brand: config.brand, ...(config.domain ? { domain: config.domain } : {}),
-    appId: config.appId, appSecret: config.appSecret,
-    allowlist: await readLegacyAllowlist(stateDir, config.appId),
-    pushTarget: await readLegacyPushTarget(stateDir, config.appId), commands: {},
-  }) as BotConfigV2;
-  await ensureIgnore(dirname(stateDir));
-  await writePrivateJson(join(stateDir, "config.json"), migrated);
-  for (const file of LEGACY_FILES) await rm(join(stateDir, file), { force: true }).catch(() => {});
-  await cleanupStaleTemps(stateDir);
-  return migrated;
-}
-
-/** Merge a v1 config and its legacy sidecars into config.json v2. Safe to call repeatedly. */
-export async function migrateConfig(stateDir: string): Promise<BotConfigV2 | undefined> {
-  try { await checkStateDirs(stateDir); }
-  catch (error) { if (isMissing(error)) return undefined; throw error; }
-  return withConfigLock(stateDir, () => migrateLocked(stateDir));
-}
-
 /** Atomic locked read-modify-write. Invalid mutations leave config.json untouched. */
-export async function updateConfig(stateDir: string, mutate: (config: BotConfigV2) => BotConfigV2 | void): Promise<BotConfigV2> {
+export async function updateConfig(stateDir: string, mutate: (config: BotConfig) => void): Promise<BotConfig> {
   return withConfigLock(stateDir, async () => {
-    const current = await migrateLocked(stateDir);
+    const current = await loadConfig(stateDir);
     if (!current) throw new Error("机器人配置不存在，请先连接机器人。");
-    const draft = JSON.parse(JSON.stringify(current)) as BotConfigV2;
-    const next = validateConfig(mutate(draft) ?? draft) as BotConfigV2;
-    if (next.version !== 2) throw new Error("机器人配置无效：仅支持 version 2。");
+    const draft = structuredClone(current);
+    mutate(draft);
+    const next = validateConfig(draft);
+    await ensureIgnore(dirname(stateDir));
     if (JSON.stringify(next) !== JSON.stringify(current)) await writePrivateJson(join(stateDir, "config.json"), next);
     await cleanupStaleTemps(stateDir);
     return next;
   });
 }
 
-async function updateConfigLocked(stateDir: string, current: BotConfigV2, next: BotConfigV2): Promise<BotConfigV2> {
-  const valid = validateConfig(next) as BotConfigV2;
-  if (JSON.stringify(valid) !== JSON.stringify(current)) await writePrivateJson(join(stateDir, "config.json"), valid);
-  await cleanupStaleTemps(stateDir);
-  return valid;
-}
-
-export async function saveCredentials(stateDir: string, credentials: Pick<BotConfigV2, "brand" | "domain" | "appId" | "appSecret" | "adminId">): Promise<BotConfigV2> {
+export async function saveCredentials(stateDir: string, credentials: Pick<BotConfig, "brand" | "domain" | "appId" | "appSecret" | "adminId">): Promise<BotConfig> {
   const adminId = validateAdminId(credentials.adminId);
-  const valid = validateConfig({ version: 1, brand: credentials.brand, appId: credentials.appId, appSecret: credentials.appSecret,
-    ...(credentials.domain ? { domain: credentials.domain } : {}) }) as BotConfigV1;
   return withConfigLock(stateDir, async () => {
-    const existing = await migrateLocked(stateDir);
-    const sameApp = existing?.appId === valid.appId ? existing : undefined;
+    const existing = await loadConfig(stateDir);
+    const sameApp = existing?.appId === credentials.appId ? existing : undefined;
     // Choose the first verified scanner under the same lock as the credential write.
     const next = validateConfig({
-      ...valid, version: 2, domain: valid.domain ?? sameApp?.domain,
+      version: 2, brand: credentials.brand, appId: credentials.appId, appSecret: credentials.appSecret,
+      domain: credentials.domain ?? sameApp?.domain,
       adminId: sameApp?.adminId ?? adminId, groups: sameApp?.groups,
       allowlist: sameApp?.allowlist ?? [],
       pushTarget: sameApp?.pushTarget ?? null, commands: existing?.commands ?? {},
-    }) as BotConfigV2;
+    });
     await ensureIgnore(dirname(stateDir));
     await writePrivateJson(join(stateDir, "config.json"), next);
-    for (const file of LEGACY_FILES) await rm(join(stateDir, file), { force: true }).catch(() => {});
     await cleanupStaleTemps(stateDir);
     return next;
-  });
-}
-
-export async function loadAllowlist(stateDir: string, appId: string): Promise<Set<string>> {
-  const config = await readConfig(stateDir);
-  if (config?.version === 2) return new Set(config.appId === appId ? config.allowlist : []);
-  return new Set(await readLegacyAllowlist(stateDir, appId));
-}
-
-export async function changeAllowlist(stateDir: string, appId: string, mutate: (users: Set<string>) => void): Promise<{ users: string[]; changed: boolean }> {
-  return withConfigLock(stateDir, async () => {
-    const current = await migrateLocked(stateDir);
-    if (current) {
-      if (current.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
-      const users = new Set(current.allowlist), before = JSON.stringify([...users].sort());
-      mutate(users);
-      if (current.adminId) users.delete(current.adminId);
-      const after = [...users].sort(), changed = JSON.stringify(after) !== before;
-      if (changed) await updateConfigLocked(stateDir, current, { ...current, allowlist: after });
-      return { users: after, changed };
-    }
-    let users: Set<string>;
-    try {
-      const stored = validateAllowlist(await readPrivateJson(join(stateDir, "allowlist.json")));
-      users = new Set(stored.appId === appId ? stored.users : []);
-    } catch (error) { if (isMissing(error)) users = new Set(); else throw error; }
-    const before = JSON.stringify([...users].sort());
-    mutate(users);
-    const after = [...users].sort();
-    if (JSON.stringify(after) === before) return { users: after, changed: false };
-    await writePrivateJson(join(stateDir, "allowlist.json"), { appId, users: after });
-    return { users: after, changed: true };
-  });
-}
-
-export async function loadPushTarget(stateDir: string, appId: string): Promise<PushTarget | undefined> {
-  const config = await readConfig(stateDir);
-  if (config?.version === 2) return config.appId === appId && config.pushTarget?.appId === appId ? config.pushTarget : undefined;
-  return await readLegacyPushTarget(stateDir, appId) ?? undefined;
-}
-
-export async function setPushTargetFor(stateDir: string, appId: string, target: PushTarget | undefined): Promise<void> {
-  await withConfigLock(stateDir, async () => {
-    const current = await migrateLocked(stateDir);
-    if (current) {
-      if (current.appId !== appId) throw new Error("配置的 App ID 已变化，请重新连接机器人。");
-      if (target && target.appId !== appId) throw new Error("推送目标不属于当前机器人。");
-      await updateConfigLocked(stateDir, current, { ...current, pushTarget: target ?? null });
-      return;
-    }
-    const path = join(stateDir, "push-target.json");
-    if (target) await writePrivateJson(path, target);
-    else await rm(path, { force: true });
   });
 }
 

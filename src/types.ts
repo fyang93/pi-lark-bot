@@ -10,18 +10,8 @@ export interface BotCommandConfig {
   argv: string[];
 }
 
-/** Legacy v1 config shape, still accepted by in-memory APIs and read-only loaders for compatibility. */
-export interface BotConfigV1 {
-  version: 1;
-  brand: "feishu" | "lark";
-  /** Region used for long-connection discovery; defaults to brand for old configs. */
-  domain?: "feishu" | "lark";
-  appId: string;
-  appSecret: string;
-}
-
-/** Current persisted config shape: .pi/lark/config.json is the sole source of truth. */
-export interface BotConfigV2 {
+/** .pi/lark/config.json is the sole source of truth. */
+export interface BotConfig {
   version: 2;
   brand: "feishu" | "lark";
   /** Region used for long-connection discovery; defaults to brand when omitted. */
@@ -35,7 +25,9 @@ export interface BotConfigV2 {
   commands: Record<string, BotCommandConfig>;
 }
 
-export type BotConfig = BotConfigV1 | BotConfigV2;
+export function configuredPushTarget(config?: BotConfig): PushTarget | undefined {
+  if (config && config.pushTarget?.appId === config.appId) return config.pushTarget;
+}
 
 /** The tenant brand, not the server region, determines the footer label. */
 export function botBadge(icon: "🐥" | "🐤" | "🥚" | "🐣", brand: string | undefined): string {

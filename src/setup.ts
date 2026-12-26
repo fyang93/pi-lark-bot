@@ -1,11 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text, matchesKey } from "@earendil-works/pi-tui";
 import { missingBotPermissions, registerBot, type PermissionFailure, type RegisteredBot } from "./registration.ts";
-import type { BotConfig } from "./types.ts";
-import { validateConfig } from "./storage.ts";
+import { validateCredentials } from "./storage.ts";
 import { renderQrCode } from "./qr.ts";
-
-type ConnectedBot = BotConfig & { adminId?: string };
 
 /** Verify grants independently of device authorization, using the original credentials. */
 export async function requestBotPermissions(ctx: ExtensionContext, config: RegisteredBot, missing: string[], signal: AbortSignal,
@@ -76,13 +73,13 @@ export async function requestBotPermissions(ctx: ExtensionContext, config: Regis
   });
 }
 
-export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Promise<ConnectedBot | undefined> {
+export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Promise<RegisteredBot | undefined> {
   if (signal.aborted) return;
-  return ctx.ui.custom<ConnectedBot | undefined>((tui, _theme, _keys, done) => {
+  return ctx.ui.custom<RegisteredBot | undefined>((tui, _theme, _keys, done) => {
     const controller = new AbortController();
     const abort = () => { controller.abort(); finish(undefined); };
     let finished = false;
-    const finish = (value: ConnectedBot | undefined) => {
+    const finish = (value: RegisteredBot | undefined) => {
       if (finished) return;
       finished = true;
       signal.removeEventListener("abort", abort);
@@ -101,8 +98,8 @@ export async function connectBot(ctx: ExtensionContext, signal: AbortSignal): Pr
       },
     }).then((result) => {
       if (finished) return;
-      const config = validateConfig({ version: 1, ...result });
-      finish(result.adminId ? { ...config, adminId: result.adminId } : config);
+      validateCredentials(result);
+      finish(result);
     }).catch(() => {
       if (finished) return;
       text = "授权失败、被拒绝或已过期。按 Esc 返回并重新扫码。";

@@ -9,7 +9,7 @@ import { CardUpdateRateLimit } from "./types.ts";
 import { isMissing, readConfigSnapshot, readPrivateJson, updateConfig, writePrivateJson } from "./storage.ts";
 import { parseBuiltin, matchConfiguredCommand, hasContext, type BotCommand, type ConfiguredCommandMatch } from "./commands.ts";
 import { parseManagement, type ManagementIntent } from "./management.ts";
-import { MAX_PROMPT_BYTES, checkReply, type ChatReply, conversationKey, type BotConfigV2, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
+import { MAX_PROMPT_BYTES, checkReply, configuredPushTarget, type ChatReply, conversationKey, type BotConfig, type BotTransport, type ReplyStream, type IncomingMessage, type ModelSpec, type PushTarget, type ConversationWorker, type WorkerFactory, type WorkerEvent, type WorkerRequest, type WorkerResponse } from "./types.ts";
 import { modelPickerCard, modelSelectedCard, parseModelCardAction } from "./model-card.ts";
 
 /** Where a full part may end: after a blank line, else a line break, else a sentence end, if that is in its second half. */
@@ -222,7 +222,7 @@ interface Channel {
   replies: Map<string, symbol>;
 }
 export interface ControllerOptions {
-  config: BotConfigV2;
+  config: BotConfig;
   stateDir: string;
   transport: BotTransport;
   workers: WorkerFactory;
@@ -272,8 +272,7 @@ export class BotController {
   private readonly senderCalls = new Map<AbortController, { key: string; senderId: string; groupId?: string; adminDM: boolean }>();
   private readonly channels = new Map<string, Channel>();
   private get pushTarget(): PushTarget | undefined {
-    const { appId, pushTarget } = this.options.config;
-    return pushTarget?.appId === appId ? pushTarget : undefined;
+    return configuredPushTarget(this.options.config);
   }
   private pushBudget: Array<{ at: number; pending: boolean }> = [];
   private readonly onError: (error: unknown) => void;
@@ -336,7 +335,7 @@ export class BotController {
     this.options.onStatus?.();
   }
 
-  private applyConfig(config: BotConfigV2, fingerprint: string): void {
+  private applyConfig(config: BotConfig, fingerprint: string): void {
     const previous = this.options.config;
     const changed = config.brand !== previous.brand || config.appSecret !== previous.appSecret;
     if (changed) this.workspace.clear();

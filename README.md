@@ -79,5 +79,6 @@ Custom commands must not reuse built-in command names (case-insensitive). See [a
 ## Limits & disabling
 
 - Do not listen with the same app from multiple machines or projects at the same time.
+- Only version 2 of `.pi/lark/config.json` is supported. If the version is rejected, move the file to a private backup, run `/lark link`, then configure access and the push target again. No grants are imported from other files.
 - Credentials and chat transcripts are stored in plaintext under `.pi/lark/` in the project—do not share or commit them.
 - To disable, turn off the extension in `pi config` and run `/reload` (or exit) in every open Pi session for that project.
